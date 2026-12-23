@@ -1,11 +1,18 @@
 namespace bloody_tokens
 
-test "chat rates exclude prompt processing and count accepted output tokens" {
-    assert turn_stats(101, 0, 500_000_000, 2_500_000_000) == "101 tok / 50.0 tok/s"
-    assert turn_stats(5, 0, 100_000_000, 400_000_000) == "5 tok / 13.3 tok/s"
-    assert turn_stats(1, 0, 100_000_000, 125_000_000) == "1 tok / 8.0 tok/s"
-    assert turn_stats(0, 0, 0, 500_000_000) == "0 tok / 0.0 tok/s"
-    assert turn_stats(2, 0, 100, 100) == "2 tok / n/a tok/s"
+test "chat counts reused input separately from accepted output and decode speed" {
+    let g = generation(Options { format: .Text, max_output_tokens: 1000 }, 145, 0)
+    g.count = 101
+    assert turn_stats(g, 0, 500_000_000, 2_500_000_000) == "101 tok / 50.0 tok/s · 0/145 input tokens cached"
+    g.cache = InputDetails { cached_tokens: 112, cache_write_tokens: 16 }
+    g.count = 5
+    assert turn_stats(g, 0, 100_000_000, 400_000_000) == "5 tok / 13.3 tok/s · 112/145 input tokens cached"
+    g.count = 1
+    assert turn_stats(g, 0, 100_000_000, 125_000_000) == "1 tok / 8.0 tok/s · 112/145 input tokens cached"
+    g.count = 0
+    assert turn_stats(g, 0, 0, 500_000_000) == "0 tok / 0.0 tok/s · 112/145 input tokens cached"
+    g.count = 2
+    assert turn_stats(g, 0, 100, 100) == "2 tok / n/a tok/s · 112/145 input tokens cached"
 }
 
 test "chat footer uses a dim branch in terminals and plain stats when redirected" {

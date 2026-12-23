@@ -33,7 +33,7 @@ Run `./bloody-tokens` to chat on the GPU. It loads the model locally and opens n
 
 Each turn includes the conversation history in the prompt. Chat automatically [reuses matching prompt tokens](#prompt-reuse) across turns. `/clear` and `/reset` discard both the history and its checkpoint. The reply limit is 512 tokens or the remaining context, whichever is smaller. If a message leaves no room for a reply, chat keeps the previous history and asks you to shorten it or clear the conversation.
 
-After each reply, the dim footer shows output count and decode speed, for example `└ 128 tok / 59.5 tok/s`. The rate excludes the first token and prompt processing. For a one-token reply it uses the full turn time. Set `NO_COLOR=1` to disable dimming. Redirected standard error gets plain `128 tok / 59.5 tok/s` lines.
+After each reply, the dim footer shows output count, decode speed and how many input tokens came from the prefix cache. For example, `└ 128 tok / 59.5 tok/s · 512/548 input tokens cached` means Blood processed 36 new prompt tokens. The rate excludes the first token and prompt processing. For a one-token reply it uses the full turn time. Set `NO_COLOR=1` to disable dimming. Redirected standard error gets the same stats in plain text.
 
 Piped input works too. Each nonempty line is a turn. Only the replies go to standard output.
 

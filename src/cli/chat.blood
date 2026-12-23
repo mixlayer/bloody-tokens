@@ -59,13 +59,14 @@ priv fn write_reply(chunk: [u8], terminal: bool) needs { std.sys.Stdio } fails {
 
 // The first token comes from prompt processing. A one-token reply has
 // no subsequent decode interval, so report its full generation time.
-priv fn turn_stats(count: u64, started: u64, first: u64, finished: u64) -> str {
+priv fn turn_stats(g: Generation, started: u64, first: u64, finished: u64) -> str {
+    let count = g.count
     let since = if count > 1 { first } else { started }
     let measured = if count > 1 { count-1 } else { count }
     let rate = if finished > since {
         std.text.fmt_f64_fixed(measured.to_f64()*1.0e9/(finished-since).to_f64(), 1)
     } else { "n/a" }
-    "$count tok / $rate tok/s"
+    "$count tok / $rate tok/s · ${g.cache.cached_tokens}/${g.input} input tokens cached"
 }
 
 priv fn turn_footer(stats: str, terminal: bool, dim: bool) -> str {
@@ -112,7 +113,7 @@ priv fn chat(args: Cli, net: Network, tok: Tokenizer)
         if job.generation.response.status == "incomplete" {
             std.sys.Stdio.eprintln("Reply stopped at the ${opts.max_output_tokens}-token limit.")
         }
-        let stats = turn_stats(job.generation.count, started, first, finished)
+        let stats = turn_stats(job.generation, started, first, finished)
         std.sys.Stdio.eprintln(turn_footer(stats, footer_terminal, dim))
         if interactive && footer_terminal { std.sys.Stdio.eprintln("") }
         history.turns.push(Turn { role: "assistant", content: job.generation.text.clone() })

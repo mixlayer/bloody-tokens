@@ -13,7 +13,7 @@ The chat UI, HTTP server, BPE tokenizer, safetensors loader, SIMD CPU kernels, a
 - **Direct BF16 checkpoints**: loads official [Qwen3.5-4B](https://huggingface.co/Qwen/Qwen3.5-4B), Qwen3.5-0.8B, Qwen3-0.6B, and [Qwen4-35B-A3B](QWEN4.md) (MoE) safetensors directly offline with FP32 accumulation.
 - **NVIDIA Vulkan GPU + CPU execution**: cooperative-matrix tiled prefill, tiled & indexed attention, block Gated DeltaNet, grouped-expert MoE routing, paged KV cache (up to 262K on Qwen3.5 / 1M on Qwen4), and multi-core SIMD CPU fallback.
 - **Verified multi-token prediction (MTP)**: drafts up to 3 tokens per GPU step on Qwen3.5 using its built-in predictor with bit-exact verification and rollback.
-- **Automatic prefix caching**: reuses live FP32 KV and DeltaNet state across chat turns and concurrent HTTP slots on dense models—bit-exact replay with up to 26× faster time-to-first-text on follow-up turns.
+- **Automatic prefix caching** reuses prompt state across chat turns and HTTP requests. On the GB10, a [Qwen4 code review follow-up](QWEN4.md#prefix-caching) reached first text in 421 ms with caching and 5,897 ms without it.
 - **Concurrent GPU batching**: up to 32 request slots (`--parallel`), batching up to 4 compatible requests concurrently with isolated caches and sampling parameters.
 
 ## Quick start
@@ -153,13 +153,13 @@ VK_DRIVER_FILES=/usr/share/vulkan/icd.d/nvidia_icd.json ./bloody-tokens --device
 
 ## Prefix caching
 
-Both chat and the HTTP server automatically reuse live FP32 KV and DeltaNet state across turns for dense Qwen3 and Qwen3.5 models on CPU and tiled NVIDIA GPUs—nothing is written to disk.
+Chat and the HTTP server reuse matching prompt prefixes in memory by default. Qwen4 supports prefix caching on CPU and NVIDIA Vulkan, including the subgroup fallback. Dense Qwen3 and Qwen3.5 support it on CPU and tiled NVIDIA GPUs. Use `--no-prefix-cache` to process the full prompt on every turn.
 
 - Keep sending the full conversation history. Blood tokenizes it with the chat template, matches every token ID against saved checkpoints in [src/api/prefix.blood](src/api/prefix.blood), and processes only the new tail.
 - Each slot holds one rolling checkpoint in memory. The server picks the longest matching idle slot, falling back to an empty or least-recently-used idle slot (shared across all clients of the process).
 - Responses report `usage.input_tokens_details.cached_tokens` (skipped tokens) and `cache_write_tokens` (newly retained tokens), both counted in `usage.input_tokens`. A few tokens at the boundary are normally replayed as the previous reply enters history.
 - Reusing live FP32 buffers guarantees bit-exact replay with no compression or decompression overhead (unlike lossy low-bit KV quantization such as [SealKV](https://arxiv.org/abs/2612.02036)).
-- Qwen4 MoE (indexed attention / lexical state) and the subgroup-only Vulkan fallback path currently run a full prefill. Disable prefix caching explicitly with `--no-prefix-cache`.
+- Qwen4 checkpoints end at a complete attention index group and preserve the two preceding token IDs and lexical convolution history. Switching between short and tiled GPU prefill can cause a cache miss. See the [Qwen4 measurements](QWEN4.md#prefix-caching).
 
 ## Benchmarks (NVIDIA GB10)
 

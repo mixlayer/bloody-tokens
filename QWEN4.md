@@ -29,6 +29,12 @@ curl -sS http://127.0.0.1:8080/v1/responses \
 
 The same [text request format](README.md#responses-api-server) works for multi-turn conversations. The [Qwen4 chat encoding](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/c93e56b88723044caa5fb44d752795e41f7a0cc8/encoding_qwen4.py) uses reasoning effort off. Blood reads the official `tokenizer-compat` vocabulary and merges, then encodes message content separately from protocol delimiters. Literal control strings inside a message remain ordinary text. No checkpoint code is executed.
 
+## Prompt reuse
+
+Chat and the Responses API reuse matching prompt prefixes by default on CPU and Vulkan. Send the full history on each request. For example, repeat the request above on an idle server. The first response records the saved prefix in `usage.input_tokens_details.cache_write_tokens`. The second reports 28 of 37 input tokens in `cached_tokens` on CPU or 16 of 37 on Vulkan. The chat footer shows the same hit count. Use `--no-prefix-cache` to process the full prompt every time.
+
+Each slot keeps one [rolling checkpoint](README.md#prefix-caching). Qwen4 saves the previous two token IDs, lexical convolution history and DeltaNet state at a complete index group. The matching KV rows and compressed keys stay in place. The extra recurrent and convolution state costs about 63 MiB per Vulkan slot.
+
 ## Execution
 
 The [configuration](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/c93e56b88723044caa5fb44d752795e41f7a0cc8/config.json) selects 30 Gated DeltaNet layers and 10 indexed attention layers. Each layer mixes four residual streams, runs eight of 256 routed experts and gates a shared expert. On Vulkan, the router, expert projections, attention, token selection and sampling run on the GPU. During prompt processing, the GPU groups tokens by expert so cooperative matrix operations can reuse the weights. Decoding uses BF16 matrix-vector products with FP32 accumulation.
@@ -38,6 +44,42 @@ The loader maps the original shards, uploads one expert bank at a time and relea
 This implementation covers text. Vision, tool calls, thinking mode and the separate Qwen4 multi-token predictor are outside this path. Qwen3.5 retains its existing predictor.
 
 ## Measurements on NVIDIA GB10
+
+### Prefix caching
+
+For a code review that started with 5,177 input tokens, the client received the first text of the follow-up in **421 ms** with caching and **5,897 ms** without it. Both runs produced the same eight tokens. The first request had no matching prefix. Across all six workloads, median time to first text on that initial request differed by at most 0.5% between modes.
+
+The same release binary ran with `--model models/Qwen4-35B-A3B --device gpu --serve 0 --parallel 1 --context 8192`. The second run added `--no-prefix-cache`. A single loopback client sent a fresh prompt, repeated it exactly, then asked two follow-up questions. Each follow-up included the full conversation with the model's actual replies. Each request used streaming, temperature zero and up to eight output tokens.
+
+These are medians of three trials per workload after warmup. The [individual timings](benchmarks/qwen4-prefix-gb10.csv) include cache counts and end-to-end latency for both GPU and CPU runs. Times run from sending the request to receiving the first nonempty text delta. Speedups use the unrounded medians. The last three columns measure the first follow-up, which adds a question to the original conversation.
+
+| First input | Repeat off | Repeat on | Speedup | Follow-up off | Follow-up on | Speedup |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 43 tokens, garden guide | 267 ms | 143 ms | 1.9× | 326 ms | 326 ms | 1.0× |
+| 481 tokens, repeated word | 556 ms | 176 ms | 3.2× | 625 ms | 291 ms | 2.1× |
+| 1,024 tokens, repeated word | 884 ms | 177 ms | 5.0× | 1,137 ms | 428 ms | 2.7× |
+| 2,112 tokens, number recall | 2,026 ms | 267 ms | 7.6× | 2,075 ms | 313 ms | 6.6× |
+| 5,177 tokens, source code | 5,841 ms | 363 ms | 16.1× | 5,897 ms | 421 ms | 14.0× |
+| 7,936 tokens, number recall | 6,980 ms | 169 ms | 41.2× | 7,040 ms | 252 ms | 27.9× |
+
+In the longest conversation, the first follow-up reused 7,920 of 7,960 input tokens. Its median time to the terminal response event fell from 7,195 ms to 404 ms. The next turn reused 7,952 of 7,988 tokens and finished in 402 ms with caching and 7,244 ms without it.
+
+The 43-token prompt reused 32 tokens on an exact repeat. Its first follow-up grew to 68 tokens and switched GPU kernels at the 64-token threshold, so the server recomputed the full prompt. The next turn reused 48 tokens.
+
+All 72 measured GPU replies matched byte for byte between modes. The client checked the token counts and confirmed zero cache reads and writes with caching disabled. The host was shared. Trials with detected GPU contention were rerun. One uncached first request for source code took 8.95 seconds and remains in the sample.
+
+The 43-, 481- and 2,112-token inputs are listed below. The 1,024-token prompt repeated ` garden` 993 times. The 7,936-token prompt used the number 8639 and 7,884 repetitions. The code review included [generation](src/api/generation.blood), [batching](src/api/batch.blood) and [HTTP serving](src/api/server.blood), then asked about speculative drafts and pending socket writes. These short replies emphasize prompt processing. Longer replies spend more time generating new tokens.
+
+#### CPU prefix caching
+
+The same client ran two smaller workloads with `--device cpu --threads 20`, starting with caching disabled. Times below are medians to first text over three trials after warmup. All 24 paired replies matched. The arithmetic request above reused 28 tokens on repeat. The other input repeated ` garden` 97 times and reused 120 tokens.
+
+| First input | Repeat off | Repeat on | Speedup | Follow-up off | Follow-up on | Speedup |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 37 tokens, arithmetic | 2,948 ms | 732 ms | 4.0× | 4,712 ms | 2,490 ms | 1.9× |
+| 128 tokens, repeated word | 10,087 ms | 646 ms | 15.6× | 12,777 ms | 3,425 ms | 3.7× |
+
+### Grouped experts
 
 The release binary served one streaming request at a time over loopback with four slots, an 8,192-token context and greedy decoding. Times start when the client sends the request and end on the first text delta. They exclude loading the model, which took 56 seconds on the final server run. The initial implementation evaluated routed tokens with separate matrix-vector products. The optimized implementation groups prompt tokens by expert. Values are medians of three warm runs for the optimized path. The initial measurements used three runs at 43 tokens and one at each longer length.
 
@@ -49,7 +91,7 @@ The release binary served one streaming request at a time over loopback with fou
 
 The 43-token prompt asked for a gardening guide. Three warm 128-token responses decoded at a median of **29.3 tokens/s** on Vulkan, excluding the first token. The CPU with 20 threads decoded at **8.4–8.8 tokens/s** on two warm 64-token runs. The longer inputs repeated the word “garden” to exercise expert reuse. The 2,112-token case asked the model to recover a number placed at the beginning and returned the correct four digits. Repetition affects routing and cache reuse, so these times are workload-specific.
 
-To reproduce the three inputs, use these strings in `input` with `stream` enabled and output limits of 128, 8 and 12 tokens respectively. The last two lines use string concatenation and repetition.
+To reproduce the full-prefill measurements, start the server with `--no-prefix-cache`. Use these strings in `input` with `stream` enabled and output limits of 128, 8 and 12 tokens respectively. The last two lines use string concatenation and repetition.
 
 ```text
 "Write an extensive guide to gardening for beginners. Cover soil, watering, seasons, and common mistakes."

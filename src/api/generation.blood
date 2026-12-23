@@ -23,8 +23,8 @@ priv struct Job {
 
 priv fn new_job(args: Cli, cfg: Decoder, opts: Options, move ids: Vec<u64>, ns: i64) -> Job needs { Backend } {
     let gen = generation(opts, ids.len(), ns)
-    let prefix = if !args.no_prefix_cache && cfg.experts.count == 0 && cfg.lexical.layer == 0 && cfg.full.index.budget == 0 {
-        Backend.prefix_plan(ids.len())
+    let prefix = if !args.no_prefix_cache {
+        Backend.prefix_plan(ids.len(), cfg.full.index.ratio)
     } else { PrefixPlan {} }
     Job {
         prefix,

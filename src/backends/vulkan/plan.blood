@@ -19,12 +19,12 @@ priv fn prefill_limit(g: Device) -> u64 { if g.tiles { GPU_BATCH } else { 32 } }
 
 // Retain whole 16-row causal tiles. A narrow final pass can become wide
 // as the conversation grows, so keep the preceding full pass in that case.
-priv fn gpu_prefix_plan(tokens: u64) -> PrefixPlan {
+priv fn gpu_prefix_plan(tokens: u64, index_ratio: u64) -> PrefixPlan {
     if tokens == 0 { return PrefixPlan {} }
     let start = (tokens-1)/GPU_BATCH*GPU_BATCH
-    let end = prefix_boundary(tokens, 16)
     let narrow = tokens-start <= 64
-    if narrow && start > 0 { end = std.num.min(end, start) }
+    let limit = if narrow && start > 0 { std.num.min(tokens, start+PREFIX_TAIL) } else { tokens }
+    let end = prefix_boundary(limit, 16, index_ratio)
     PrefixPlan { end, narrow: tokens <= 64, group_from: if narrow { tokens } else { start } }
 }
 
@@ -402,7 +402,7 @@ priv fn record_stack(g: Device, c: Decoder, stack: Stack, slot: u64, width: u64,
                     let jobs = f.heads*SEAL_PARTS/heads/warps
                     dispatch(g, cmd, "seal_attention", set, if heads == 1 { jobs } else { n }, if heads == 1 { n } else { jobs })?
                     dispatch(g, cmd, "seal_merge", set, f.heads, n)?
-                } else if n >= 128 && heads > 1 {
+                } else if (wide || n >= 128) && heads > 1 {
                     dispatch(g, cmd, "grouped_attention", set, n, f.heads*PREFILL_PARTS/heads/warps)?
                     dispatch(g, cmd, "grouped_merge", set, f.heads, n)?
                 } else {
@@ -461,7 +461,7 @@ priv fn compile_gpu(g: Device, c: Decoder, mut stack: Stack) needs { Vk } fails 
         }
         // These short suffixes belong to a longer tiled prefill. Retain
         // its attention and recurrence, shrinking just the matrix work.
-        if g.reuse {
+        if g.reuse && g.tiles {
             program.suffix32 = record_stack(g, c, stack, slot, 32, sequences, false, true)?
             program.suffix64 = record_stack(g, c, stack, slot, 64, sequences, false, true)?
         }

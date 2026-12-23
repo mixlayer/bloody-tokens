@@ -49,6 +49,7 @@ priv struct Cache {
     kv: u64 = 0,
     pending: Vec<f32> = [],
     keys: Vec<f32> = [],
+    saved_key_len: u64 = 0,
     history: Vec<f32> = [],
     state: Vec<f32> = [],
 }
@@ -56,7 +57,7 @@ priv struct Cache {
 @derive(Copy)
 priv struct Sequence {
     prompt_len: u64 = 0,
-    previous: TokenContext = TokenContext {},
+    ngrams: NgramHistory = NgramHistory {},
     slot: u64 = 0, bank: u64 = 0, pos: u64 = 0, count: u64 = 0,
     capture: u64 = 0,
 }
@@ -64,8 +65,9 @@ priv struct Sequence {
 priv struct Cursor {
     // Keep a reusable prompt's recent KV rows separate from generated rows.
     prompt_len: u64 = 0,
-    previous: TokenContext = TokenContext {},
+    ngrams: NgramHistory = NgramHistory {},
     lexical: Vec<f32> = [],
+    saved_lexical: Vec<f32> = [],
     group: Vec<Sequence> = [],
     // The CPU grows KV vectors on demand. GPU storage is reserved per slot.
     layers: Vec<Cache> = [],

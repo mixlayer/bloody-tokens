@@ -58,7 +58,7 @@ priv fn acquire_slot(mut pool: Requests, mut job: Job, slots: u64) -> bool {
         job.cache.resume = true
         job.pos = best
         job.generation.cache.cached_tokens = best
-        if best == job.prefix.end { snapshot_delta(mut job.cache) }
+        if best == job.prefix.end { snapshot_cpu(mut job.cache) }
         if p.predicted && p.next.to_u64() == job.prompt[best] {
             job.predictor = move p.predictor
             job.predictor.resume = true

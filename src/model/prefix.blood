@@ -10,19 +10,28 @@ priv struct PrefixPlan {
     group_from: u64 = 0,
 }
 
-// The chat template removes the generation marker when a reply becomes
-// history. Leave that tail for replay, including the predictor's lookahead.
+// Leave space to replay the chat template's generation marker and the
+// predictor's lookahead when a reply becomes history.
 // This is only a placement heuristic. All reused IDs must match exactly.
-priv fn prefix_boundary(tokens: u64, stride: u64) -> u64 {
-    if tokens <= 8 { 0 } else { (tokens-8)/stride*stride }
+priv const PREFIX_TAIL: u64 = 8
+
+priv fn prefix_boundary(tokens: u64, stride: u64, index_ratio: u64) -> u64 {
+    if tokens <= PREFIX_TAIL { return 0 }
+    let end = (tokens-PREFIX_TAIL)/stride*stride
+    // Completing a group replaces its first raw key on Vulkan. Stop at a
+    // complete group so later writes cannot change the saved index.
+    while index_ratio > 0 && end%index_ratio != 0 { end -= stride }
+    end
 }
 
-// Host cursors advance KV by appending but mutate their delta layers in
-// place. Snapshot just those layers once, at a complete CPU batch boundary.
-// Vulkan keeps both types of state on device and has no host layers.
-priv fn snapshot_delta(mut state: Cursor) {
-    for layer in state.layers {
-        if layer.kv == 0 && !layer.state.is_empty() {
+// CPU checkpoints fall at a batch boundary. Only the convolution histories
+// and DeltaNet state change in place. KV rows and index keys are append-only.
+priv fn snapshot_cpu(mut state: Cursor) {
+    state.saved_lexical = state.lexical.clone()
+    for layer in mut state.layers {
+        if layer.kv != 0 {
+            layer.saved_key_len = layer.keys.len()
+        } else if !layer.state.is_empty() {
             state.saved.push(Cache { history: layer.history.clone(), state: layer.state.clone() })
         }
     }
@@ -32,12 +41,16 @@ priv fn trim_cursor(mut state: Cursor, tokens: u64) -> bool {
     state.resume = false
     state.bank = 0
     state.undo.clear()
+    state.lexical = move state.saved_lexical
+    state.saved_lexical = []
     for j in 0..state.layers.len() {
         let i = state.layers.len()-1-j
         let width = state.layers[i].kv
         if width != 0 {
             state.layers[i].history.truncate(tokens*width)
             state.layers[i].state.truncate(tokens*width)
+            state.layers[i].keys.truncate(state.layers[i].saved_key_len)
+            state.layers[i].pending.clear()
         } else if !state.layers[i].state.is_empty() {
             let .Ok(saved) = (try state.saved.pop()) else { return false }
             state.layers[i] = move saved

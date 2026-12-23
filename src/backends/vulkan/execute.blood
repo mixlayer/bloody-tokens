@@ -82,12 +82,14 @@ priv layer Nvidia(move gpu: Device): Backend needs { Vk, VkExtension, std.Unsafe
             params.write_at(0, g.context.to_u32())
             // Stride over the dispatched rows, including padding. Otherwise
             // extra rows in a solo prompt could select stale batch metadata.
-            // A short suffix of a wide prefill must still run its original
-            // block recurrence and flash attention, with only live rows scored.
-            let wide = state.resume && (size > 1 || pos%GPU_BATCH+width > 64)
+            // Keep the original attention and recurrence for short suffixes.
+            // Every cacheable tiled MoE pass also used grouped experts, even
+            // at widths below the wide attention threshold.
+            let wide = state.resume && g.tiles && (size > 1 || pos%GPU_BATCH+width > 64)
             let stride = GPU_BATCHES[batch_index(width)]
-            if state.resume && pos%GPU_BATCH != 0 {
-                stride = std.num.max(stride, if wide { 32 } else { 16 })
+            if state.resume && pos%prefill_limit(g) != 0 {
+                let grouped_experts = g.tiles && cfg.experts.count > 0
+                stride = std.num.max(stride, if wide || grouped_experts { 32 } else { 16 })
             }
             params.write_at(1, stride.to_u32())
             params.write_at(PREFIX_BASE, g.prefix_base.to_u32())
@@ -179,10 +181,11 @@ priv layer Nvidia(move gpu: Device): Backend needs { Vk, VkExtension, std.Unsafe
     }
 
     fn prefill_size() -> u64 { std.sync.Mutex.with<Device, u64>(lock) { mut g => prefill_limit(g) } }
-    fn prefix_plan(tokens: u64) -> PrefixPlan {
+    fn prefix_plan(tokens: u64, index_ratio: u64) -> PrefixPlan {
         std.sync.Mutex.with<Device, PrefixPlan>(lock) { mut g =>
-            if g.reuse { gpu_prefix_plan(tokens) }
-            else { PrefixPlan {} }
+            if !g.reuse { PrefixPlan {} }
+            else if g.tiles { gpu_prefix_plan(tokens, index_ratio) }
+            else { PrefixPlan { end: prefix_boundary(tokens, 16, index_ratio), group_from: tokens } }
         }
     }
     fn failed() -> bool { std.sync.Mutex.with<Device, bool>(lock) { mut g => g.failed } }

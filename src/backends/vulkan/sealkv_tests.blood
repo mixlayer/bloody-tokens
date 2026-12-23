@@ -18,7 +18,7 @@ test "SealKV layout matches K4V4 and covers speculative stage boundaries" {
         let first = SEAL_PREFIX+sealed_rows(n)
         assert first%32 == 0 && n-first <= SEAL_TAIL && n-first >= 225
         assert n+4-first <= SEAL_REPLY_RING
-        let prefix = gpu_prefix_plan(n).end
+        let prefix = gpu_prefix_plan(n, 0).end
         let start = prefix/GPU_BATCH*GPU_BATCH
         assert n-(SEAL_PREFIX+sealed_rows(start)) <= SEAL_PROMPT_RING
     }
@@ -161,7 +161,7 @@ priv fn check_seal_inference(net: Network, ids: [u64]) needs { Backend, std.sys.
 
 test "SealKV checkpoint replay, paged attention and speculative rollback" {
     // A seven-token final chunk must replay one tile from the last page.
-    let plan = gpu_prefix_plan(KV_PAGE+GPU_BATCH+7)
+    let plan = gpu_prefix_plan(KV_PAGE+GPU_BATCH+7, 0)
     assert plan.end == KV_PAGE+GPU_BATCH-16
     provide { std.sys.Host } {
         if std.sys.Env.var("QWEN_TEST_DEVICE") == .Some("gpu") {

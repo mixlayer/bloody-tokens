@@ -292,8 +292,11 @@ priv fn open_gpu(mut g: Device, cfg: Decoder, context: u64, slots: u64) needs { 
         g.flash = false
         g.block_delta = false
     }
-    g.reuse = g.reuse && g.flash
-    if g.reuse && g.block_delta && cfg.delta.taps <= 16 {
+    // Indexed attention keeps completed groups in the KV cache. Its
+    // sequential DeltaNet kernel can checkpoint without flash attention.
+    let indexed = cfg.full.index.budget > 0
+    g.reuse = g.reuse && (g.flash || indexed)
+    if g.reuse && (g.block_delta || indexed) && cfg.layers.contains(.Delta) && cfg.delta.taps <= 16 {
         let layout = delta_layout(cfg.hidden, cfg.delta)
         let count = if g.grouped { slots } else { 1 }
         let base = layout.history + (layout.size-layout.history)*count

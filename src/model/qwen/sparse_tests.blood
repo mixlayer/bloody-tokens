@@ -33,7 +33,8 @@ test "Vulkan shader generation for sparse experts and stream mixers" {
         verify_shader("mix", mix_streams_shader(c))?
         verify_shader("lexical_input", lexical_input_shader(c))?
         verify_shader("lexical_gate", lexical_gate_shader(c))?
-        verify_shader("lexical_conv", lexical_conv_shader(c))?
+        verify_shader("lexical_conv", lexical_conv_shader(c, false))?
+        verify_shader("lexical_prefix", lexical_conv_shader(c, true))?
     }
 }
 

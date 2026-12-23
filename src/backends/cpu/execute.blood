@@ -5,7 +5,9 @@ priv layer Cpu(threads: u64): Backend needs { std.tasks.Tasks } {
     fn group_context() -> u64 { 0 }
     fn group_width(tokens: u64, _resume: bool) -> u64 { tokens }
     fn prefill_size() -> u64 { 4 }
-    fn prefix_plan(tokens: u64) -> PrefixPlan { PrefixPlan { end: prefix_boundary(tokens, 4) } }
+    fn prefix_plan(tokens: u64, index_ratio: u64) -> PrefixPlan {
+        PrefixPlan { end: prefix_boundary(tokens, 4, index_ratio) }
+    }
     fn failed() -> bool { false }
     fn close() {}
     fn prepare(mut _m: Matrix) fails { ModelError } {}
@@ -60,7 +62,7 @@ priv layer Cpu(threads: u64): Backend needs { std.tasks.Tasks } {
             let (out, _) = cpu_mix(threads, cfg, streams, last, false)
             for i in 0..x.len() { x[i] = out[i] }
         }
-        if state.capture > 0 { snapshot_delta(mut state) }
+        if state.capture > 0 { snapshot_cpu(mut state) }
     }
 
     fn select(head: Matrix, x: [f32], sampling: [Sampling]) -> Vec<u64> {

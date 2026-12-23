@@ -39,14 +39,16 @@ test "GEMM tiles exactly cover the packed prompt and projection" {
 }
 
 test "prompt reuse keeps a live tail and preserves the cold prefill path" {
-    assert prefix_boundary(7, 4) == 0 && prefix_boundary(26, 4) == 16
-    assert gpu_prefix_plan(23).end == 0 && gpu_prefix_plan(24).end == 16
-    assert gpu_prefix_plan(64).narrow && !gpu_prefix_plan(65).narrow
-    assert gpu_prefix_plan(1024).end == 1008 && gpu_prefix_plan(1031).end == 1008
-    assert gpu_prefix_plan(1032).end == 1024 && gpu_prefix_plan(1088).end == 1024
-    assert gpu_prefix_plan(1089).end == 1072
+    assert prefix_boundary(7, 4, 0) == 0 && prefix_boundary(26, 4, 0) == 16
+    assert gpu_prefix_plan(23, 0).end == 0 && gpu_prefix_plan(24, 0).end == 16
+    assert gpu_prefix_plan(64, 0).narrow && !gpu_prefix_plan(65, 0).narrow
+    assert gpu_prefix_plan(1024, 0).end == 1008 && gpu_prefix_plan(1031, 0).end == 1008
+    assert gpu_prefix_plan(1032, 0).end == 1024 && gpu_prefix_plan(1088, 0).end == 1024
+    assert gpu_prefix_plan(1089, 0).end == 1072
+    assert gpu_prefix_plan(37, 4).end == 16
+    assert gpu_prefix_plan(1088, 3).end == 1008
     for n in 24..4097 {
-        let cut = gpu_prefix_plan(n).end
+        let cut = gpu_prefix_plan(n, 0).end
         assert cut%16 == 0 && cut+8 <= n && n-cut <= 64
     }
 }

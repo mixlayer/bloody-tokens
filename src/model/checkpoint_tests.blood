@@ -38,8 +38,8 @@ priv fn reference(model: str) -> Reference fails { ModelError } {
     }
 }
 
-priv fn check_checkpoint(dir: str, cfg: Decoder, turns: [Turn], ref: Reference) needs { Backend, std.sys.Fs, std.sys.Stdio } fails { ModelError } {
-    let tok = tokenizer(dir, cfg)?
+priv fn check_checkpoint(args: Cli, cfg: Decoder, turns: [Turn], ref: Reference) needs { Backend, std.sys.Fs, std.sys.Stdio } fails { ModelError } {
+    let tok = tokenizer(args.model, cfg)?
     assert encode(tok, "Hello, 世界! I'm 42.\n\n🙂") == ref.sample
     if cfg.arch == .Qwen35 {
         let cjk: Vec<u64> = [117628, 99204, 108664, 95789, 96442, 147991, 101926, 101625, 141311]
@@ -56,13 +56,14 @@ priv fn check_checkpoint(dir: str, cfg: Decoder, turns: [Turn], ref: Reference) 
             198, 248045, 74455, 198, 248068, 248069]
         assert prompt == expected
     }
-    let net = network(dir, cfg)?
+    let net = network(args.model, cfg)?
     defer close_network(move net)
-    check_loaded(net, tok, cfg, prompt, ref)
+    check_loaded(net, tok, args, prompt, ref)
 }
 
-priv fn check_loaded(net: Network, tok: Tokenizer, cfg: Decoder, prompt: Vec<u64>, ref: Reference)
+priv fn check_loaded(net: Network, tok: Tokenizer, args: Cli, prompt: Vec<u64>, ref: Reference)
     needs { Backend, std.sys.Stdio } {
+    let cfg = net.config
     assert prompt.len() == ref.next.len()
     let state = Cursor {}
     for i in 0..prompt.len() {
@@ -122,23 +123,37 @@ priv fn check_loaded(net: Network, tok: Tokenizer, cfg: Decoder, prompt: Vec<u64
         n *= 2
     }
     if Backend.group_size() > 1 { check_gpu_sequences(net, tok, prompt, ref) }
-    if Backend.prefill_size() == 4 && cfg.experts.count == 0 {
+    if Backend.prefill_size() == 4 {
         let cursor = Cursor { capture: 4 }
         let _ = forward(net, mut cursor, 0, prompt.view_of()[0..4], false)
         cursor.capture = 0
         let expected = forward(net, mut cursor, 4, prompt.view_of()[4..8], false)
-        let _ = forward(net, mut cursor, 8, prompt.view_of()[8..10], true)
+        let _ = forward(net, mut cursor, 8, prompt.view_of()[8..10], cfg.predictor)
         assert trim_cursor(mut cursor, 4)
+        cursor.resume = true
         let actual = forward(net, mut cursor, 4, prompt.view_of()[4..8], false)
         assert_identical(actual, expected)
+    } else if cfg.arch == .Qwen4Moe && Backend.prefill_size() == 32 {
+        check_prefix_replay(net, prompt.view_of()[0..32], 16, 16)
     }
     let opts = Options { max_output_tokens: 10 }
-    let job = Job { prompt: prompt.clone(), cache: Cursor {}, seed: 0, speculate: cfg.predictor,
-        generation: generation(opts, prompt.len(), 0) }
-    let output = std.bytes.Bytes.new()
-    while progress(net, tok, mut job, mut output) != .Done {}
-    assert job.generation.text == ref.answer
-    if cfg.predictor { assert job.generation.response.status == "completed" }
+    let pool = Requests {}
+    let attempts = if cfg.arch == .Qwen4Moe { 2u64 } else { 1u64 }
+    for i in 0..attempts {
+        let job = new_job(args, cfg, opts, prompt.clone(), 0)
+        assert acquire_slot(mut pool, mut job, 1)
+        let output = std.bytes.Bytes.new()
+        while progress(net, tok, mut job, mut output) != .Done {}
+        assert job.generation.text == ref.answer
+        if cfg.predictor { assert job.generation.response.status == "completed" }
+        if cfg.arch == .Qwen4Moe {
+            let cut = if args.device == "cpu" { 28u64 } else { 16u64 }
+            let cached = if i == 0 { 0 } else { cut }
+            assert job.generation.cache.cached_tokens == cached
+            assert job.generation.cache.cache_write_tokens == cut-cached
+        }
+        release_slot(mut pool, move job)
+    }
     std.sys.Stdio.eprintln("Verified ${cfg.id} tokenizer, ${prompt.len()} next-token predictions, logit, seeded sampling and generation")
 }
 
@@ -191,12 +206,13 @@ priv fn check_prefix_replay(net: Network, ids: [u64], cut: u64, later: u64) need
 priv fn check_chunked_prefill(net: Network, prompt: [u64]) needs { Backend } {
     let ids: Vec<u64> = []
     for i in 0..513 { ids.push(prompt[i%prompt.len()]) }
-    if Backend.prefix_plan(513).end > 0 {
+    let reuse = Backend.prefix_plan(513, net.config.full.index.ratio).end > 0
+    if reuse {
         check_prefix_replay(net, ids, 480, 496)
         check_prefix_replay(net, ids.view_of()[0..64], 32, 48)
         check_prefix_replay(net, ids.view_of()[0..32], 16, 16)
     }
-    let cut = if Backend.prefix_plan(513).end > 0 { 480u64 } else { 0u64 }
+    let cut = if reuse { 480u64 } else { 0u64 }
     let solo = Cursor { capture: cut }
     let expected = forward(net, mut solo, 0, ids, false)
     solo.capture = 0
@@ -206,12 +222,13 @@ priv fn check_chunked_prefill(net: Network, prompt: [u64]) needs { Backend } {
     let width = Backend.group_width(161, false)
     let group = Cursor { group: [
         Sequence { slot: 2, count: 3 },
-        Sequence { slot: 1, bank: 2, pos: 352, count: 161, capture: if cut > 0 { cut-352 } else { 0 } },
+        Sequence { slot: 1, bank: 2, pos: 352, count: 161, ngrams: split.ngrams, capture: if cut > 0 { cut-352 } else { 0 } },
     ] }
     let packed = Vec.filled<u64>(2*width, prompt[1])
     for i in 0..3 { packed[i] = ids[i] }
     for i in 0..161 { packed[width+i] = ids[352+i] }
     let batch = forward(net, mut group, 0, packed, false)
+    split.ngrams = group.group[1].ngrams
     let resumed = forward(net, mut split, 513, [prompt[0]], false)
     assert !Backend.failed()
     let h = net.config.hidden
@@ -225,19 +242,20 @@ priv fn check_chunked_prefill(net: Network, prompt: [u64]) needs { Backend } {
         // Resume one grouped checkpoint and one solo checkpoint together.
         // Overwrite only the first slot's snapshot, then revisit it alone.
         let warm = Cursor { resume: true, group: [
-            Sequence { slot: 1, pos: cut, count: 33, capture: 16 },
-            Sequence { slot: 0, pos: cut, count: 17 },
+            Sequence { slot: 1, pos: cut, count: 33, capture: 16, ngrams: split.ngrams },
+            Sequence { slot: 0, pos: cut, count: 17, ngrams: solo.ngrams },
         ] }
         let suffix = Vec.filled<u64>(128, 0)
         for i in 0..33 { suffix[i] = ids[cut+i]; suffix[64+i] = ids[cut+i] }
         let y = forward(net, mut warm, 0, suffix, false)
         assert_identical(y.view_of()[0..33*h], expected.view_of()[cut*h..513*h])
         assert_identical(y.view_of()[64*h..81*h], expected.view_of()[cut*h..497*h])
-        let again = Cursor { slot: 1, resume: true }
+        let again = Cursor { slot: 1, resume: true, ngrams: warm.group[0].ngrams }
         let tail = forward(net, mut again, 496, ids.view_of()[496..513], false)
         assert_identical(tail, expected.view_of()[496*h..513*h])
     }
 
+    if net.config.experts.count > 0 { return }
     // Compare against the FP32 attention and sequential recurrence on
     // 64-row chunks, including a final one-row chunk and its successor.
     let small_chunks = Cursor { slot: 3 }
@@ -285,8 +303,8 @@ priv fn check_page_replay(net: Network, prompt: [u64], boundary: u64 = KV_PAGE, 
 // The same slot can move between solo and batched execution at every
 // step. A padded solo pass must ignore metadata from the previous group.
 priv fn check_gpu_sequences(net: Network, tok: Tokenizer, prompt: [u64], ref: Reference) needs { Backend } {
-    if Backend.prefill_size() >= 513 && net.config.experts.count == 0 { check_chunked_prefill(net, prompt) }
-    if Backend.prefill_size() == GPU_BATCH && Backend.group_context() > KV_PAGE && Backend.prefix_plan(KV_PAGE).end > 0 {
+    if Backend.prefill_size() >= 513 { check_chunked_prefill(net, prompt) }
+    if Backend.prefill_size() == GPU_BATCH && Backend.group_context() > KV_PAGE && Backend.prefix_plan(KV_PAGE, net.config.full.index.ratio).end > 0 {
         check_page_replay(net, prompt)
     }
     let options: Vec<Sampling> = []
@@ -301,7 +319,7 @@ priv fn check_gpu_sequences(net: Network, tok: Tokenizer, prompt: [u64], ref: Re
     let _ = forward(net, mut group, 0, [prompt[7], prompt[8], p[0], p[1]], false)
     let other = Cursor {}
     let _ = forward(net, mut other, 0, prompt[4..9], false)
-    solo.previous = group.group[1].previous
+    solo.ngrams = group.group[1].ngrams
     let actual = forward(net, mut solo, 2, [prompt[2]], false)
     for i in 0..actual.len() {
         assert actual[i] >= expected[i]-0.0001 && actual[i] <= expected[i]+0.0001
@@ -348,10 +366,10 @@ test "official checkpoint inference" {
     provide { std.sys.Host } {
         if std.sys.Env.var("QWEN_TEST_DEVICE") is .Some(device) {
             let name = std.sys.Env.var("QWEN_TEST_MODEL") ?? "Qwen3.5-4B"
-            let dir = "models/$name"
-            let cfg = checkpoint_config(dir)?
+            let args = cli.parse<Cli>(["--device", device, "--model", "models/$name", "--mtp-steps", "1"])?
+            let cfg = checkpoint_config(args.model)?
             let expected = reference(name)?
-            if device == "gpu" {
+            if args.device == "gpu" {
                 provide { std.Unsafe } {
                     provide { Vk, VkExtension } {
                         let optional = !std.sys.Env.var("QWEN_TEST_FALLBACK").is_some()
@@ -362,14 +380,14 @@ test "official checkpoint inference" {
                         open_gpu(mut gpu, cfg, context, 4)?
                         provide { Nvidia(move gpu) } {
                             defer Backend.close()
-                            check_checkpoint(dir, cfg, turns, expected)?
+                            check_checkpoint(args, cfg, turns, expected)?
                         }
                     }
                 }
             } else {
-                assert device == "cpu"
+                assert args.device == "cpu"
                 provide { std.tasks.Tasks = std.tasks.PoolTasks } {
-                    provide { Cpu(20) } { check_checkpoint(dir, cfg, turns, expected)? }
+                    provide { Cpu(20) } { check_checkpoint(args, cfg, turns, expected)? }
                 }
             }
         }

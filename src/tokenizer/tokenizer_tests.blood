@@ -1,0 +1,36 @@
+namespace bloody_tokens
+
+test "Qwen byte alphabet and word boundaries" {
+    let u = unicode_tables()
+    assert byte_alphabet()[288] == 32
+    assert word_end(u, " hello!", 0, 7) == 6
+    assert word_end(u, "12", 0, 2) == 1
+    assert word_end(u, "'re", 0, 3) == 3
+}
+
+test "checkpoint tokenizer rejects missing files" {
+    provide { std.sys.Host } {
+        assert (try tokenizer("no-such-checkpoint", decoder_config(TEST_CONFIG, "missing")?)).is_err()
+    }
+}
+
+test "long BPE runs merge equal ranked pairs from the left" {
+    let merges = Map.new<u64, Merge>()
+    merges.insert(pair(1, 1), Merge { rank: 0, id: 2 })
+    merges.insert(pair(2, 2), Merge { rank: 1, id: 3 })
+    let t = Tokenizer { unicode: unicode_tables(), tokens: [], specials: [], singles: Vec.filled<u64>(256, 1), merges }
+    let bytes = Vec.filled<u8>(1027, 97)
+    let out: Vec<u64> = []
+    bpe(t, bytes, mut out)
+    assert out.len() == 258
+    for i in 0..256 { assert out[i] == 3 }
+    assert out[256] == 2 && out[257] == 1
+}
+
+test "NFC handles accents, blocked composition and Hangul" {
+    let u = unicode_tables()
+    assert nfc(u, "Cafe\u{301}") == "Café"
+    assert nfc(u, "\u{1100}\u{1161}\u{11a8}") == "각"
+    assert nfc(u, "q\u{307}\u{323}") == "q\u{323}\u{307}"
+    assert nfc(u, "A\u{305}\u{30a}") == "A\u{305}\u{30a}"
+}

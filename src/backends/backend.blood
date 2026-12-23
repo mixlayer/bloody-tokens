@@ -1,0 +1,66 @@
+namespace bloody_tokens
+
+@derive(Copy, Eq)
+priv enum MatrixRole { Embedding, Shared, Head, Linear, Mix, Control }
+
+priv struct Commands {
+    verify: u64 = 0,
+    by_batch: [u64; 11] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+}
+
+priv struct Matrix {
+    rows: u64,
+    cols: u64,
+    data: std.bytes.Bytes,
+    role: MatrixRole = .Linear,
+    source: Option<Tensor> = .None,
+    set: u64 = 0,
+    commands: Commands = Commands {},
+    greedy: Commands = Commands {},
+    proposals: Commands = Commands {},
+    stochastic: Commands = Commands {},
+}
+
+priv struct Stack {
+    blocks: Vec<Block>,
+    mixer_set: u64 = 0,
+    lexical_set: u64 = 0,
+    mixer: Option<Mixer> = .None,
+    lexical: Option<Lexical> = .None,
+    programs: Vec<Commands> = [],
+}
+
+priv fn compile_stack(cfg: Decoder, move blocks: Vec<Block>) -> Stack needs { Backend } fails { ModelError } {
+    let stack = Stack { blocks: move blocks }
+    Backend.compile(cfg, mut stack)?
+    stack
+}
+
+@derive(Copy)
+priv struct Sampling {
+    proposal: bool = false,
+    temperature: f32 = 0.0,
+    top_p: f32 = 1.0,
+    seed: u32 = 0,
+    step: u32 = 0,
+}
+
+// Model assembly prepares immutable parameters once. Each request owns an
+// independent cursor, including the speculative checkpoint for its slot.
+priv service Backend {
+    fn group_size() -> u64;
+    fn prefill_size() -> u64;
+    fn failed() -> bool;
+    fn close();
+    fn prepare(mut m: Matrix) fails { ModelError };
+    fn prepare_experts(mut m: Matrix, data: [u8]) fails { ModelError };
+    fn bind_block(cfg: Decoder, mut block: Block) fails { ModelError };
+    fn compile(cfg: Decoder, mut stack: Stack) fails { ModelError };
+    fn mul(m: Matrix, x: [f32]) -> Vec<f32>;
+    fn run_stack(cfg: Decoder, stack: Stack, files: [std.ReadMap], features: [f32], mut state: Cursor, pos: u64, mut x: [f32], verify: bool);
+    fn select(head: Matrix, x: [f32], sampling: [Sampling]) -> Vec<u64>;
+}
+
+priv fn project(m: Matrix, x: [f32]) -> Vec<f32> needs { Backend } {
+    Backend.mul(m, x)
+}

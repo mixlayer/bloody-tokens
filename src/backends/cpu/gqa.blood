@@ -1,0 +1,77 @@
+namespace bloody_tokens
+
+// All MRoPE axes have the same position for a text-only prompt.
+priv fn rotation(s: FullSpec, pos: u64) -> Vec<f32> {
+    let rot = zeros(s.rotary)
+    let half = s.rotary/2
+    for i in 0..half {
+        let phase = pos.to_f32() * std.f32.pow(s.theta, -i.to_f32()/half.to_f32())
+        rot[i] = phase.cos()
+        rot[i+half] = phase.sin()
+    }
+    rot
+}
+
+priv fn rope(mut head: [f32], w: [f32], rot: [f32], eps: f32) {
+    let scale: f32 = 1.0 / (dot(head, head) / head.len().to_f32() + eps).sqrt()
+    for i in 0..head.len() { head[i] *= scale * w[i] }
+    let half = rot.len()/2
+    for i in 0..half {
+        let x = head[i]
+        let y = head[i+half]
+        head[i] = x * rot[i] - y * rot[i+half]
+        head[i+half] = x * rot[i+half] + y * rot[i]
+    }
+}
+
+@inline @overflow(wrap)
+priv fn add_weighted(mut out: [f32], value: [f32], weight: f32) {
+    let w = std.simd.f32x4.splat(weight)
+    let i: u64 = 0
+    while i < value.len() {
+        let acc = std.simd.f32x4.load_slice(out, i)
+        std.simd.f32x4.fma(std.simd.f32x4.load_slice(value, i), w, acc).store_slice(mut out, i)
+        i += 4
+    }
+}
+
+@overflow(wrap)
+priv fn full_attention(s: FullSpec, eps: f32, mut c: Cache, mut mix: [f32], qw: [f32], kw: [f32], rot: [f32], indexer: Option<Indexer>) -> Vec<f32> {
+    let d = s.dim
+    let kv = full_kv(s)
+    let start = full_stride(s) * s.heads
+    for h in 0..s.kv_heads { rope(mut mix[start+h*d..start+(h+1)*d], kw, rot, eps) }
+    for value in mix[start..start+kv] { c.history.push(value) }
+    for value in mix[start+kv..start+2*kv] { c.state.push(value) }
+    let selected: Vec<u64> = if indexer is .Some(index) {
+        indexed_positions(s, eps, mut c, mut mix, index, rot)
+    } else { [] }
+    let n = if selected.is_empty() { c.state.len() / kv } else { selected.len() }
+    let scores = zeros(n)
+    let y = zeros(full_width(s))
+    let scale: f32 = 1.0 / d.to_f32().sqrt()
+    for h in 0..s.heads {
+        let group = h / (s.heads / s.kv_heads)
+        let p = h * full_stride(s)
+        rope(mut mix[p..p+d], qw, rot, eps)
+        let peak: f32 = -1.0e30
+        for t in 0..n {
+            let at = (if selected.is_empty() { t } else { selected[t] }) * kv + group * d
+            scores[t] = dot(mix[p..p+d], c.history.view_of()[at..at+d]) * scale
+            if scores[t] > peak { peak = scores[t] }
+        }
+        let total: f32 = 0.0
+        let out = y.slice_mut(h*d, (h+1)*d)
+        for t in 0..n {
+            let at = (if selected.is_empty() { t } else { selected[t] }) * kv + group * d
+            let weight = (scores[t] - peak).exp()
+            total += weight
+            add_weighted(mut out, c.state.view_of()[at..at+d], weight)
+        }
+        for j in 0..d {
+            let gate = if s.gated { sigmoid(mix[p+d+j]) } else { 1.0 }
+            out[j] *= gate / total
+        }
+    }
+    y
+}

@@ -1,0 +1,230 @@
+namespace bloody_tokens
+
+// Token IDs, next-token predictions and terminal logits from float32
+// Transformers on the pinned, unmodified BF16 checkpoints.
+priv struct Reference {
+    sample: Vec<u64>,
+    next: Vec<u64>,
+    logit: f32,
+    answer: str,
+}
+
+priv fn reference(model: str) -> Reference fails { ModelError } {
+    let hybrid: Vec<u64> = [9419, 11, 220, 96748, 0, 353, 2688, 220, 19, 17, 13, 271, 169171]
+    match model {
+        "Qwen4-35B-A3B" => Reference {
+            sample: hybrid, logit: 25.2635, answer: "41",
+            next: [25, 271, 6065, 3296, 3296, 198, 198, 198, 198, 198, 82, 198, 6065, 248069, 248069,
+                6065, 513, 279, 17, 17, 11, 16, 22, 15, 198, 424, 279, 4087, 13, 271, 248044, 248044,
+                248044, 16, 248068, 248069, 19],
+        },
+        "Qwen3.5-4B" => Reference {
+            sample: hybrid, logit: 25.331, answer: "41",
+            next: [846, 198, 3710, 369, 279, 16, 15, 13, 16, 248046, 248046, 248046,
+                728, 279, 4087, 248046, 248046, 198, 248045, 248045, 198, 248068, 271, 248069, 271, 19],
+        },
+        "Qwen3.5-0.8B" => Reference {
+            sample: hybrid, logit: 24.210806, answer: "41",
+            next: [846, 198, 3710, 369, 279, 16, 15, 15, 16, 248046, 248046, 248046,
+                279, 279, 4087, 248046, 248046, 198, 248045, 74455, 198, 248068, 271, 248069, 271, 19],
+        },
+        "Qwen3-0.6B" => Reference {
+            sample: [9707, 11, 220, 99489, 0, 358, 2776, 220, 19, 17, 382, 145080],
+            logit: 29.534924, answer: "17 + 24 = 41",
+            next: [14582, 198, 106287, 374, 279, 16, 15, 17779, 16, 18, 10, 220, 279, 279,
+                4226, 11, 2308, 198, 151644, 198, 151667, 151667, 198, 151668, 271, 16],
+        },
+        _ => fail bad_model("No reference for $model"),
+    }
+}
+
+priv fn check_checkpoint(dir: str, cfg: Decoder, turns: [Turn], ref: Reference) needs { Backend, std.sys.Fs, std.sys.Stdio } fails { ModelError } {
+    let tok = tokenizer(dir, cfg)?
+    assert encode(tok, "Hello, 世界! I'm 42.\n\n🙂") == ref.sample
+    if cfg.arch == .Qwen35 {
+        let cjk: Vec<u64> = [117628, 99204, 108664, 95789, 96442, 147991, 101926, 101625, 141311]
+        assert encode(tok, "在日常学术写作中需要引用的文献及其相关材料") == cjk
+    }
+    if cfg.arch == .Qwen4Moe {
+        let literal: Vec<u64> = [32, 13314, 741, 29, 417, 27, 91, 316, 6018, 91, 29, 41358, 52033]
+        assert encode_segment(tok, "A<think> B<|im_end|> Cafe\u{301}", false) == literal
+    } else { assert encode(tok, "Café") == encode(tok, "Cafe\u{301}") }
+    let prompt = prompt_tokens(tok, cfg.arch, turns)
+    if cfg.arch == .Qwen4Moe {
+        let expected: Vec<u64> = [248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 974, 13, 248046, 198,
+            248045, 846, 198, 3710, 369, 220, 16, 22, 10, 17, 19, 30, 20052, 1132, 279, 1324, 13, 248046,
+            198, 248045, 74455, 198, 248068, 248069]
+        assert prompt == expected
+    }
+    let net = network(dir, cfg)?
+    defer close_network(move net)
+    check_loaded(net, tok, cfg, prompt, ref)
+}
+
+priv fn check_loaded(net: Network, tok: Tokenizer, cfg: Decoder, prompt: Vec<u64>, ref: Reference)
+    needs { Backend, std.sys.Stdio } {
+    assert prompt.len() == ref.next.len()
+    let state = Cursor {}
+    for i in 0..prompt.len() {
+        let hidden = forward(net, mut state, i, [prompt[i]], false)
+        let logits = if net.head is .Some(head) { project(head, hidden) }
+            else { project(net.embed, norm_batch(hidden, net.norm, cfg.epsilon)) }
+        assert !Backend.failed() && argmax(logits) == ref.next[i]
+        if i+1 == prompt.len() {
+            let peak = logits[ref.next[i]]
+            // In layer 34, experts 8 and 9 by rank differ by 2.4e-6 at
+            // position 27. FP32 reduction order can change the last route.
+            let tolerance: f32 = if cfg.arch == .Qwen4Moe { 0.25 } else { 0.001 }
+            assert peak > ref.logit - tolerance && peak < ref.logit + tolerance
+            for j in 0..16 {
+                let opts = Sampling { seed: 0x9ab1c2d3, step: j.to_u32(), temperature: 1.8,
+                    top_p: if j < 5 { 0.01 } else if j < 10 { 0.7 } else { 1.0 } }
+                let picked = choose(net, hidden, net.norm, opts)
+                assert picked[0] == sample(logits, opts) && !Backend.failed()
+            }
+        }
+    }
+    if cfg.arch != .Qwen4Moe {
+        // Reuse a just-occupied slot, force rejection twice, and check the
+        // replacement positions against independent, single-step reference IDs.
+        let retry = Cursor {}
+        for i in 0..2 {
+            let _ = forward(net, mut retry, i, [prompt[i], 0], true)
+            rollback(mut retry)
+        }
+        let corrected = forward(net, mut retry, 2, [prompt[2], prompt[3]], false)
+        let ids = choose(net, corrected, net.norm, Sampling {})
+        assert ids[0] == ref.next[2] && ids[1] == ref.next[3] && !Backend.failed()
+    }
+    // A zero hidden state gives every token the same logit. The two
+    // backends must retain the same first twenty IDs and break ties by ID.
+    let zero = zeros(cfg.hidden)
+    assert choose(net, zero, net.norm, Sampling {})[0] == 0
+    for i in 0..4 {
+        let sampling = Sampling { seed: 77, step: i.to_u32(), temperature: 1.0 }
+        assert choose(net, zero, net.norm, sampling)[0] == sample(zeros(32), sampling)
+    }
+    // Check causal masks at the first and last reference positions of
+    // each wide prefill variant, including a partially padded final group.
+    let n: u64 = 8
+    while n <= Backend.prefill_size() {
+        let padded = prompt.clone()
+        while padded.len() < n { padded.push(0) }
+        let cursor = Cursor {}
+        let batch = forward(net, mut cursor, 0, padded.view_of()[0..n], false)
+        let last = std.num.min(n, prompt.len())-1
+        let h = cfg.hidden
+        assert choose(net, batch.view_of()[0..h], net.norm, Sampling {})[0] == ref.next[0]
+        assert choose(net, batch.view_of()[last*h..(last+1)*h], net.norm, Sampling {})[0] == ref.next[last]
+        n *= 2
+    }
+    if Backend.group_size() > 1 { check_gpu_sequences(net, tok, prompt, ref) }
+    let opts = Options { max_output_tokens: 10 }
+    let job = Job { prompt: prompt.clone(), cache: Cursor {}, seed: 0, speculate: cfg.predictor,
+        generation: generation(opts, prompt.len(), 0) }
+    let output = std.bytes.Bytes.new()
+    while progress(net, tok, mut job, mut output) != .Done {}
+    assert job.generation.text == ref.answer
+    if cfg.predictor { assert job.generation.response.status == "completed" }
+    std.sys.Stdio.eprintln("Verified ${cfg.id} tokenizer, ${prompt.len()} next-token predictions, logit, seeded sampling and generation")
+}
+
+// The same slot can move between solo and batched execution at every
+// step. A padded solo pass must ignore metadata from the previous group.
+priv fn check_gpu_sequences(net: Network, tok: Tokenizer, prompt: [u64], ref: Reference) needs { Backend } {
+    let options: Vec<Sampling> = []
+    for i in 0..4 { options.push(Sampling { temperature: 1.0, top_p: 0.25+i.to_f32()*0.25, seed: 145, step: i.to_u32() }) }
+    let selected = choose_rows(net, zeros(4*net.config.hidden), net.norm, options)
+    for i in 0..4 { assert selected[i] == sample(zeros(32), options[i]) }
+    let p = prompt[0..2]
+    let solo = Cursor { slot: 1 }
+    let _ = forward(net, mut solo, 0, p, false)
+    let expected = forward(net, mut solo, 2, [prompt[2]], false)
+    let group = Cursor { group: [Sequence { slot: 3, count: 2 }, Sequence { slot: 1, count: 2 }] }
+    let _ = forward(net, mut group, 0, [prompt[7], prompt[8], p[0], p[1]], false)
+    let other = Cursor {}
+    let _ = forward(net, mut other, 0, prompt[4..9], false)
+    solo.previous = group.group[1].previous
+    let actual = forward(net, mut solo, 2, [prompt[2]], false)
+    for i in 0..actual.len() {
+        assert actual[i] >= expected[i]-0.0001 && actual[i] <= expected[i]+0.0001
+    }
+    if net.config.predictor {
+        // Accept each possible prefix, then overwrite rejected KV entries.
+        for kept in 1..4 {
+            let trial = Cursor { slot: 2, bank: 3 }
+            let _ = forward(net, mut trial, 0, prompt[0..4], true)
+            for _ in kept..4 { rollback(mut trial) }
+            let x = forward(net, mut trial, kept, [prompt[kept]], false)
+            assert choose(net, x, net.norm, Sampling {})[0] == ref.next[kept]
+        }
+    }
+    // Exercise the scheduler with four live slots, then three and two,
+    // including non-streaming clients with pending terminal responses.
+    let jobs = Map.new<u64, Job>()
+    for i in 0..4 {
+        let ids: Vec<u64> = []
+        for id in prompt { ids.push(id) }
+        let opts = Options { max_output_tokens: 1+i }
+        jobs.insert(i, Job { cache: Cursor { slot: i }, predictor: Cursor { slot: i }, prompt: move ids,
+            seed: 0, speculate: net.config.predictor, generation: generation(opts, prompt.len(), 0) })
+    }
+    let completed: u64 = 0
+    for _ in 0..6 {
+        let keys = jobs.keys()
+        for i in keys {
+            let out = std.bytes.Bytes.new()
+            let step = schedule(net, tok, mut jobs, i, 0, mut out)
+            if step == .Done {
+                assert !out.is_empty()
+                completed += 1
+            } else { assert step == .Wait && out.is_empty() }
+        }
+    }
+    assert completed == 4 && jobs.is_empty() && !Backend.failed()
+}
+
+test "official checkpoint inference" {
+    let (_, turns) = parse_request("Qwen/Qwen3.5-4B", r#"{"input":"What is 17+24? Give only the number."}"#)?
+    let text = "<|im_start|>user\nWhat is 17+24? Give only the number.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+    assert render_prompt(.Qwen35, turns) == text && render_prompt(.Qwen3, turns) == text
+    provide { std.sys.Host } {
+        if std.sys.Env.var("QWEN_TEST_DEVICE") is .Some(device) {
+            let name = std.sys.Env.var("QWEN_TEST_MODEL") ?? "Qwen3.5-4B"
+            let dir = "models/$name"
+            let cfg = checkpoint_config(dir)?
+            let expected = reference(name)?
+            if device == "gpu" {
+                provide { std.Unsafe } {
+                    provide { Vk, VkExtension } {
+                        let gpu = Device {}
+                        open_gpu(mut gpu, cfg, GPU_BATCH, 4)?
+                        if std.sys.Env.var("QWEN_TEST_FALLBACK").is_some() { gpu.tiles = false }
+                        provide { Nvidia(move gpu) } {
+                            defer Backend.close()
+                            check_checkpoint(dir, cfg, turns, expected)?
+                        }
+                    }
+                }
+            } else {
+                assert device == "cpu"
+                provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+                    provide { Cpu(20) } { check_checkpoint(dir, cfg, turns, expected)? }
+                }
+            }
+        }
+    }
+}
+
+test "loader rejects a missing safetensors shard" {
+    provide { std.sys.Host } {
+        provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            provide { Cpu(1) } {
+                if (try network("no-such-checkpoint", decoder_config(TEST_CONFIG, "missing")?)) is .Ok(net) {
+                    close_network(move net)
+                    assert false
+                }
+            }
+        }
+    }
+}

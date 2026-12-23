@@ -1,0 +1,47 @@
+namespace bloody_tokens
+
+test "Blood CPU dot products expand signed BF16 and accumulate in FP32" {
+    let w = std.bytes.Bytes.new()
+    for i in 0..512 { w.push_u16_le(if i % 2 == 0 { 0x3f80 } else { 0xc000 }) }
+    let m = Matrix { rows: 64, cols: 8, data: move w }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { Cpu(2) } {
+            let y = project(m, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0])
+            assert y[0] == -24.0 && y[63] == -24.0
+        }
+    }
+}
+
+test "delta memory decays and updates a value channel" {
+    let row = zeros(128)
+    let k = zeros(128)
+    k[0] = 1.0
+    assert delta_row(mut row.view_of_mut(), k, k, 4.0, 0.5, 1.0) == 2.0
+    assert delta_row(mut row.view_of_mut(), k, k, 5.0, 0.5, 0.5) == 3.0
+}
+
+test "sampling obeys greedy and top p controls" {
+    let logits = zeros(64)
+    logits[24] = 4.0
+    assert sample(logits, Sampling {}) == 24
+    assert sample(logits, Sampling { temperature: 1.0, top_p: 0.01 }) == 24
+}
+
+test "four prompt rows have the same projection as independent steps" {
+    let w = std.bytes.Bytes.new()
+    for i in 0..512 { w.push_u16_le(if i % 3 == 0 { 0x3f80 } else { 0xc000 }) }
+    let matrix = Matrix { rows: 64, cols: 8, data: move w }
+    let x = zeros(32)
+    for i in 0..x.len() { x[i] = i.to_f32() }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { Cpu(2) } {
+            let y = project(matrix, x)
+            let partial = project(matrix, x.view_of()[0..24])
+            for i in 0..partial.len() { assert partial[i] == y[i] }
+            for i in 0..4 {
+                let single = project(matrix, x.view_of()[i*8..i*8+8])
+                for j in 0..64 { assert y[i*64+j] == single[j] }
+            }
+        }
+    }
+}

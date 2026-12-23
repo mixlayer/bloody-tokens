@@ -1,0 +1,47 @@
+namespace bloody_tokens
+
+test "string input, instructions and Qwen non-thinking prompt" {
+    let (o, turns) = parse_request("Qwen/Qwen3.5-4B", r#"{"instructions":"brief","input":" hi ","stream":true,"temperature":0.5,"max_output_tokens":12}"#)?
+    assert o.format == .Events && o.max_output_tokens == 12 && o.temperature == 0.5
+    let p = render_prompt(.Qwen35, turns)
+    assert p == "<|im_start|>system\nbrief<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+}
+
+test "message history and typed text parts" {
+    let (_, turns) = parse_request("Qwen/Qwen3.5-4B", r#"{"input":[{"role":"developer","content":"brief"},{"role":"user","content":"hi"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hello"}]},{"role":"user","content":[{"type":"input_text","text":"再"},{"type":"input_text","text":"见"}]}]}"#)?
+    let p = render_prompt(.Qwen35, turns)
+    assert p.contains("<|im_start|>assistant\nhello<|im_end|>\n<|im_start|>user\n再见<|im_end|>")
+}
+
+test "reject malformed or unsupported requests" {
+    let cases: Vec<str> = ["{", "{}", r#"{"input":"x","model":"other"}"#, r#"{"input":"x","temperature":3}"#, r#"{"input":"x","max_output_tokens":-1}"#, r#"{"input":[{"role":"user","content":[{"type":"input_image"}]}]}"#]
+    for body in cases { assert (try parse_request("Qwen/Qwen3.5-4B", body)).is_err() }
+}
+
+test "context clamps the default budget and respects explicit limits" {
+    let (o, _) = parse_request("Qwen/Qwen3.5-4B", r#"{"input":"hi"}"#)?
+    assert fit_context(mut o, 490, 512) && o.max_output_tokens == 22
+    let (limited, _) = parse_request("Qwen/Qwen3.5-4B", r#"{"input":"hi","max_output_tokens":24}"#)?
+    assert !fit_context(mut limited, 490, 512)
+    assert fit_context(mut limited, 488, 512)
+    assert !fit_context(mut limited, 512, 512)
+}
+
+test "stateless text API rejects unsupported operations" {
+    let cases: Vec<str> = [
+        r#"{"input":"x","store":true}"#,
+        r#"{"input":"x","previous_response_id":"resp_old"}"#,
+        r#"{"input":"x","reasoning":{"effort":"high"}}"#,
+        r#"{"input":"x","tools":[{"type":"web_search"}]}"#,
+        r#"{"input":"x","text":{"format":{"type":"json_schema"}}}"#,
+    ]
+    for body in cases { assert (try parse_request("Qwen/Qwen3.5-4B", body)).is_err() }
+}
+
+test "model identity and prompt style come from the selected checkpoint" {
+    let (opts, turns) = parse_request("Qwen/Qwen3-0.6B", r#"{"model":"qwen3-0.6b","input":" hi "}"#)?
+    assert opts.model == "qwen3-0.6b"
+    assert render_prompt(.Qwen3, turns).contains("user\n hi <|im_end|>")
+    assert render_prompt(.Qwen35, turns).contains("user\nhi<|im_end|>")
+    assert (try parse_request("Qwen/Qwen3-0.6B", r#"{"model":"Qwen3.5-4B","input":"hi"}"#)).is_err()
+}

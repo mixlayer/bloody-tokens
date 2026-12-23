@@ -1,0 +1,84 @@
+namespace bloody_tokens
+
+// Checkpoint conventions stay at the model boundary.
+priv fn qwen_config(root: std.json.Value, v: std.json.Value, id: str, arch: Architecture) -> Decoder fails { ModelError } {
+    let hybrid = arch != .Qwen3
+    let sparse = arch == .Qwen4Moe
+    let expected = if sparse { "qwen4_moe_text" } else { "qwen3_5_text" }
+    if !v.is_object() || (hybrid && field(v, "model_type").as_str() != .Some(expected.clone())) {
+        fail bad_model("Expected a $expected decoder in text_config")
+    }
+    if field(v, "hidden_act").as_str() != .Some("silu") || field(v, "attention_bias").as_bool() == .Some(true) ||
+        field(v, "use_sliding_window").as_bool() == .Some(true) || !field(v, "rope_scaling").is_null() ||
+        !field(root, "quantization_config").is_null() || (!sparse && !field(v, "num_experts").is_null()) {
+        fail bad_model("Only BF16 Qwen with SiLU, unscaled RoPE and bias-free global attention is supported")
+    }
+    let count = dimension(v, "num_hidden_layers")?
+    let hidden = dimension(v, "hidden_size")?
+    let ffn = dimension(v, if sparse { "moe_intermediate_size" } else { "intermediate_size" })?
+    let vocab = dimension(v, "vocab_size")?
+    let eos = dimension(v, "eos_token_id")?
+    let eps = field(v, "rms_norm_eps").as_f64() ?? 0.0
+    if count > 128 || hidden > 32768 || ffn > 131072 || hidden % 8 != 0 || ffn % 8 != 0 ||
+        eos >= vocab || eps <= 0.0 || eps > 1.0 {
+        fail bad_model("Invalid decoder dimensions, eos_token_id or rms_norm_eps")
+    }
+    let heads = dimension(v, "num_attention_heads")?
+    let kv = dimension(v, "num_key_value_heads")?
+    let dim = dimension(v, "head_dim")?
+    let rope = if hybrid { field(v, "rope_parameters") } else { v }
+    let theta = field(rope, "rope_theta").as_f64() ?? 0.0
+    let factor = field(rope, "partial_rotary_factor").as_f64() ?? 1.0
+    if heads > 256 || heads % kv != 0 || dim > 512 || dim % 8 != 0 ||
+        theta <= 0.0 || theta > 1.0e12 || factor <= 0.0 || factor > 1.0 ||
+        (field(rope, "rope_type").as_str() ?? "default") != "default" {
+        fail bad_model("Unsupported attention heads or rotary parameters")
+    }
+    let rotary = (dim.to_f64() * factor).to_u64()
+    if rotary == 0 || rotary % 2 != 0 { fail bad_model("Invalid rotary dimension") }
+    let full = FullSpec { heads, kv_heads: kv, dim, rotary, theta: theta.to_f32(),
+        gated: field(v, "attn_output_gate").as_bool() ?? hybrid }
+    let layers: Vec<LayerKind> = []
+    let kinds = field(v, "layer_types")
+    if !kinds.is_null() && (!kinds.is_array() || kinds.len() != count) {
+        fail bad_model("layer_types must match num_hidden_layers")
+    }
+    let interval = field(v, "full_attention_interval").as_u64() ?? 4
+    if interval == 0 { fail bad_model("Invalid full_attention_interval") }
+    for i in 0..count {
+        if kinds.is_null() {
+            layers.push(if hybrid && (i+1) % interval != 0 { .Delta } else { .Full })
+        } else {
+            let name = (kinds.at(i) ?? std.json.Value.Null).as_str() ?? ""
+            if name == "full_attention" || (sparse && name == "indexed_attention") { layers.push(.Full) }
+            else if name == "linear_attention" && hybrid { layers.push(.Delta) }
+            else { fail bad_model("Unsupported layer type '$name' at index $i") }
+        }
+    }
+    let delta = DeltaSpec {}
+    if layers.contains(.Delta) {
+        delta = DeltaSpec {
+            keys: dimension(v, "linear_num_key_heads")?, values: dimension(v, "linear_num_value_heads")?,
+            key_dim: dimension(v, "linear_key_head_dim")?, value_dim: dimension(v, "linear_value_head_dim")?,
+            taps: dimension(v, "linear_conv_kernel_dim")?,
+        }
+        if delta.values > 256 || delta.values % delta.keys != 0 || delta.key_dim > 512 ||
+            delta.key_dim % 8 != 0 || delta.value_dim > 512 || delta.value_dim % 8 != 0 ||
+            delta.taps < 2 || delta.taps > 16 {
+            fail bad_model("Invalid Gated DeltaNet heads, dimensions or convolution width")
+        }
+    }
+    let mtp = field(v, "mtp_num_hidden_layers").as_u64() ?? 0
+    if mtp > 1 || (!hybrid && mtp > 0) || field(v, "mtp_use_dedicated_embeddings").as_bool() == .Some(true) {
+        fail bad_model("Unsupported multi-token predictor layout")
+    }
+    let tied = field(v, "tie_word_embeddings").as_bool() ?? (field(root, "tie_word_embeddings").as_bool() ?? false)
+    let prefix = if field(root, "text_config").is_object() { "model.language_model." } else { "model." }
+    // Qwen4 has separate MTP projections and residual streams. The dense
+    // predictor is only valid for the single-bridge Qwen3.5 layout.
+    let c = Decoder { arch, tensor_prefix: prefix, id: id.clone(), hidden, intermediate: ffn, vocab, eos, epsilon: eps.to_f32(), tied,
+        max_positions: dimension(v, "max_position_embeddings")?, predictor: mtp == 1 && !sparse,
+        norm_offset: if hybrid { 1.0 } else { 0.0 }, layers, full, delta }
+    if sparse { qwen_sparse_config(mut c, v)? }
+    c
+}

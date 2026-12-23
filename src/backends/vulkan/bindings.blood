@@ -1,0 +1,63 @@
+namespace bloody_tokens
+
+// Direct Linux LP64 bindings. Handles, pointers and VkDeviceSize are 64-bit.
+// Small Vulkan creation records are laid out in aligned 64-bit words. Two
+// adjacent uint32 fields occupy a single word in little-endian order.
+priv extern service Vk {
+    fn alloc(n: u64) -> u64 = "malloc";
+    fn release(p: u64) = "free";
+    fn upload(dst: u64, @ptr src: [u8], n: u64) -> u64 = "memcpy";
+    fn download(@ptr mut dst: [f32], src: u64, n: u64) -> u64 = "memmove";
+    fn instance(@ptr info: [u64], a: u64, mut result: u64) -> i32 = "vkCreateInstance";
+    fn devices(instance: u64, mut n: u32, @ptr mut devices: [u64]) -> i32 = "vkEnumeratePhysicalDevices";
+    fn features(physical: u64, data: u64) = "vkGetPhysicalDeviceFeatures2";
+    fn proc(instance: u64, name: std.ffi.CStr) -> u64 = "vkGetInstanceProcAddr";
+    fn properties(physical: u64, @ptr mut data: [u32]) = "vkGetPhysicalDeviceProperties2";
+    fn families(physical: u64, mut n: u32, @ptr mut data: [u32]) = "vkGetPhysicalDeviceQueueFamilyProperties";
+    fn memory(physical: u64, @ptr mut data: [u32]) = "vkGetPhysicalDeviceMemoryProperties";
+    fn device(physical: u64, @ptr info: [u64], a: u64, mut result: u64) -> i32 = "vkCreateDevice";
+    fn queue(d: u64, family: u32, i: u32, mut result: u64) = "vkGetDeviceQueue";
+    fn buffer(d: u64, @ptr info: [u64], a: u64, mut result: u64) -> i32 = "vkCreateBuffer";
+    fn requirements(d: u64, buffer: u64, @ptr mut req: [u64]) = "vkGetBufferMemoryRequirements";
+    fn allocate(d: u64, @ptr info: [u64], a: u64, mut result: u64) -> i32 = "vkAllocateMemory";
+    fn bind(d: u64, b: u64, mem: u64, off: u64) -> i32 = "vkBindBufferMemory";
+    fn map(d: u64, mem: u64, off: u64, n: u64, flags: u32, mut ptr: u64) -> i32 = "vkMapMemory";
+    fn unmap(d: u64, mem: u64) = "vkUnmapMemory";
+    fn layout(d: u64, @ptr info: [u64], a: u64, mut result: u64) -> i32 = "vkCreateDescriptorSetLayout";
+    fn descriptors(d: u64, @ptr info: [u64], a: u64, mut result: u64) -> i32 = "vkCreateDescriptorPool";
+    fn pipeline_layout(d: u64, @ptr info: [u64], a: u64, mut result: u64) -> i32 = "vkCreatePipelineLayout";
+    fn shader(d: u64, @ptr info: [u64], a: u64, mut result: u64) -> i32 = "vkCreateShaderModule";
+    fn pipeline(d: u64, cache: u64, n: u32, @ptr info: [u64], a: u64, mut result: u64) -> i32 = "vkCreateComputePipelines";
+    fn commands(d: u64, @ptr info: [u64], a: u64, mut result: u64) -> i32 = "vkCreateCommandPool";
+    fn set(d: u64, @ptr info: [u64], mut result: u64) -> i32 = "vkAllocateDescriptorSets";
+    fn update(d: u64, n: u32, @ptr writes: [u64], copies: u32, p: u64) = "vkUpdateDescriptorSets";
+    fn command(d: u64, @ptr info: [u64], mut result: u64) -> i32 = "vkAllocateCommandBuffers";
+    fn begin(cmd: u64, @ptr info: [u64]) -> i32 = "vkBeginCommandBuffer";
+    fn bind_pipeline(cmd: u64, point: u32, pipeline: u64) = "vkCmdBindPipeline";
+    fn bind_set(cmd: u64, point: u32, layout: u64, first: u32, n: u32, @ptr sets: [u64], count: u32, offsets: u64) = "vkCmdBindDescriptorSets";
+    fn dispatch(cmd: u64, x: u32, y: u32, z: u32) = "vkCmdDispatch";
+    fn copy(cmd: u64, src: u64, dst: u64, count: u32, @ptr ranges: [u64]) = "vkCmdCopyBuffer";
+    fn free_command(d: u64, pool: u64, count: u32, @ptr commands: [u64]) = "vkFreeCommandBuffers";
+    fn barrier(cmd: u64, src: u32, dst: u32, flags: u32, count: u32, @ptr memory: [u64], buffers: u32, b: u64, images: u32, i: u64) = "vkCmdPipelineBarrier";
+    fn wait(d: u64, n: u32, @ptr fences: [u64], all: u32, timeout: u64) -> i32 = "vkWaitForFences";
+    fn end(cmd: u64) -> i32 = "vkEndCommandBuffer";
+    fn submit(queue: u64, n: u32, @ptr info: [u64], fence: u64) -> i32 = "vkQueueSubmit";
+    fn fence(d: u64, @ptr info: [u64], a: u64, mut result: u64) -> i32 = "vkCreateFence";
+    fn drop_fence(d: u64, fence: u64, a: u64) = "vkDestroyFence";
+    fn status(d: u64, fence: u64) -> i32 = "vkGetFenceStatus";
+    fn reset(d: u64, count: u32, @ptr fences: [u64]) -> i32 = "vkResetFences";
+    fn drop_buffer(d: u64, b: u64, a: u64) = "vkDestroyBuffer";
+    fn free_memory(d: u64, m: u64, a: u64) = "vkFreeMemory";
+    fn drop_commands(d: u64, p: u64, a: u64) = "vkDestroyCommandPool";
+    fn drop_shader(d: u64, p: u64, a: u64) = "vkDestroyShaderModule";
+    fn drop_pipeline(d: u64, p: u64, a: u64) = "vkDestroyPipeline";
+    fn drop_pipeline_layout(d: u64, p: u64, a: u64) = "vkDestroyPipelineLayout";
+    fn drop_descriptors(d: u64, p: u64, a: u64) = "vkDestroyDescriptorPool";
+    fn drop_layout(d: u64, p: u64, a: u64) = "vkDestroyDescriptorSetLayout";
+    fn drop_device(d: u64, a: u64) = "vkDestroyDevice";
+    fn drop_instance(i: u64, a: u64) = "vkDestroyInstance";
+}
+
+priv extern service VkExtension {
+    @indirect priv fn matrix_properties(fp: u64, physical: u64, count: u64, data: u64) -> i32;
+}

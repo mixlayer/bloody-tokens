@@ -1,0 +1,151 @@
+namespace bloody_tokens
+
+@derive(std.Json)
+priv struct Part {
+    r#type: str = "output_text",
+    text: str,
+    annotations: Vec<str> = [],
+    logprobs: Vec<str> = [],
+}
+
+@derive(std.Json)
+priv struct Message {
+    id: str,
+    r#type: str = "message",
+    role: str = "assistant",
+    status: str,
+    content: Vec<Part> = [],
+}
+
+@derive(Copy, std.Json)
+priv struct InputDetails { cached_tokens: u64 = 0, cache_write_tokens: u64 = 0 }
+
+@derive(Copy, std.Json)
+priv struct OutputDetails { reasoning_tokens: u64 = 0 }
+
+@derive(Copy, std.Json)
+priv struct Usage {
+    input_tokens: u64,
+    input_tokens_details: InputDetails = InputDetails {},
+    output_tokens: u64,
+    output_tokens_details: OutputDetails = OutputDetails {},
+    total_tokens: u64,
+}
+
+@derive(std.Json)
+priv struct Incomplete { reason: str = "max_output_tokens" }
+
+@derive(std.Json)
+priv struct Failure { code: str = "server_error", message: str = "Model inference failed." }
+
+@derive(std.Json)
+priv struct Response {
+    id: str,
+    object: str = "response",
+    created_at: i64,
+    status: str = "in_progress",
+    error: Option<Failure> = .None,
+    incomplete_details: Option<Incomplete> = .None,
+    model: str,
+    instructions: Option<str>,
+    max_output_tokens: u64,
+    temperature: f64,
+    top_p: f64,
+    output: Vec<Message> = [],
+    usage: Option<Usage> = .None,
+    parallel_tool_calls: bool = false,
+    tools: Vec<str> = [],
+    tool_choice: str = "none",
+    store: bool = false,
+}
+
+priv struct Generation {
+    input: u64,
+    count: u64 = 0,
+    format: OutputFormat,
+    sequence: u64 = 0,
+    response: Response,
+    item: Message,
+    text: str = "",
+    pending: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+priv fn generation(opts: Options, input: u64, ns: i64) -> Generation {
+    let response = Response {
+        id: "resp_$ns", created_at: ns / 1_000_000_000,
+        model: opts.model.clone(), instructions: opts.instructions.clone(),
+        max_output_tokens: opts.max_output_tokens,
+        temperature: opts.temperature, top_p: opts.top_p,
+    }
+    let item = Message { id: "msg_$ns", status: "in_progress" }
+    Generation { input, format: opts.format, response, item }
+}
+
+// Every dynamic payload is JSON encoded before SSE framing.
+priv fn event(mut out: std.bytes.Bytes, mut seq: u64, kind: str, fields: str) {
+    let name = "response.$kind"
+    let data = "{\"type\":\"$name\",\"sequence_number\":$seq,$fields}"
+    http.write_sse_event(mut out, .Some(name), .None, data, .None)
+    seq += 1
+}
+
+priv fn item_fields(g: Generation) -> str {
+    "\"output_index\":0,\"item\":${std.json.encode(g.item)}"
+}
+
+priv fn part_fields(g: Generation) -> str {
+    "\"item_id\":${std.json.encode(g.item.id)},\"output_index\":0,\"content_index\":0"
+}
+
+priv fn start_events(mut g: Generation, mut out: std.bytes.Bytes) {
+    let response = "\"response\":${std.json.encode(g.response)}"
+    event(mut out, mut g.sequence, "created", response)
+    event(mut out, mut g.sequence, "in_progress", response)
+    let item = item_fields(g)
+    let part = part_fields(g)
+    let blank = std.json.encode(Part { text: "" })
+    event(mut out, mut g.sequence, "output_item.added", item)
+    event(mut out, mut g.sequence, "content_part.added", "$part,\"part\":$blank")
+}
+
+// Byte-pair tokens can split a Unicode scalar across calls.
+priv fn append_text(mut g: Generation, piece: [u8], last: bool, mut out: std.bytes.Bytes) {
+    g.pending.push_bytes(piece)
+    let n = if last { g.pending.len() } else { std.bytes.utf8_safe_prefix_len(g.pending, g.pending.len()) }
+    if n == 0 { return }
+    let delta = std.text.from_utf8_lossy(g.pending.view_range(0, n))
+    g.pending.consume(n)
+    g.text.push(delta)
+    if g.format == .Text {
+        out.push_str(delta)
+    } else if g.format == .Events {
+        let part = part_fields(g)
+        event(mut out, mut g.sequence, "output_text.delta", "$part,\"delta\":${std.json.encode(delta)},\"logprobs\":[]")
+    }
+}
+
+priv fn finish(mut g: Generation, failed: bool, mut out: std.bytes.Bytes) {
+    append_text(mut g, "", true, mut out)
+    let status = if failed { "failed" } else if g.count >= g.response.max_output_tokens { "incomplete" } else { "completed" }
+    g.response.status = status.clone()
+    if g.format == .Text { return }
+    if status == "incomplete" { g.response.incomplete_details = .Some(Incomplete {}) }
+    if failed { g.response.error = .Some(Failure {}) }
+    g.response.usage = .Some(Usage { input_tokens: g.input, output_tokens: g.count, total_tokens: g.input + g.count })
+    g.item.status = if failed { "incomplete" } else { status.clone() }
+    g.item.content.push(Part { text: g.text.clone() })
+    if g.format == .Events {
+        let part = part_fields(g)
+        let item = item_fields(g)
+        event(mut out, mut g.sequence, "output_text.done", "$part,\"text\":${std.json.encode(g.text)},\"logprobs\":[]")
+        event(mut out, mut g.sequence, "content_part.done", "$part,\"part\":${std.json.encode(g.item.content[0])}")
+        event(mut out, mut g.sequence, "output_item.done", item)
+    }
+    g.response.output.push(g.item.clone())
+    let json = std.json.encode(g.response)
+    if g.format == .Events {
+        event(mut out, mut g.sequence, status, "\"response\":$json")
+    } else {
+        out.push_str(json)
+    }
+}

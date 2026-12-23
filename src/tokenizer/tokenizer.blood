@@ -1,0 +1,235 @@
+namespace bloody_tokens
+
+@derive(Copy)
+priv struct Merge { rank: u64, id: u64 }
+
+priv struct Tokenizer {
+    unicode: Unicode,
+    tokens: Vec<std.bytes.Bytes>,
+    singles: Vec<u64>,
+    specials: Vec<str>,
+    stops: Vec<u64> = [],
+    merges: Map<u64, Merge>,
+}
+
+priv fn pair(a: u64, b: u64) -> u64 { (a << 32) | b }
+
+// Invert the GPT byte alphabet used by the official vocabulary.
+priv fn byte_alphabet() -> Vec<u8> {
+    let table = Vec.filled<u8>(324, 0)
+    let extra: u64 = 256
+    for b in 0..256 {
+        if b < 33 || (b > 126 && b < 161) || b == 173 {
+            table[extra] = b.to_u8()
+            extra += 1
+        } else {
+            table[b] = b.to_u8()
+        }
+    }
+    table
+}
+
+priv fn tokenizer(root: str, cfg: Decoder) -> Tokenizer needs { std.sys.Fs } fails { ModelError } {
+    let dir = if cfg.arch == .Qwen4Moe { "$root/tokenizer-compat" } else { root.clone() }
+    let vocab = read_model_file("$dir/vocab.json")?
+    let .Ok(.Object { keys, values }) = (try std.json.Value.parse(vocab)) else { fail bad_model("Invalid vocabulary") }
+    let base = keys.len()
+    if base < 256 || base > cfg.vocab { fail bad_model("Invalid base vocabulary size") }
+    let ids = Map.with_capacity<str, u64>(base)
+    let alphabet = byte_alphabet()
+    let tokens = Vec.filled<std.bytes.Bytes>(base, std.bytes.Bytes.new())
+    let singles = Vec.filled<u64>(256, std.u64.MAX)
+    for i in 0..keys.len() {
+        let .Some(id) = values[i].as_u64() else { fail bad_model("Invalid token id") }
+        if id >= base || tokens[id].len() > 0 || keys[i].is_empty() { fail bad_model("Invalid or duplicate token id") }
+        let token = std.bytes.Bytes.new()
+        let at: u64 = 0
+        while at < keys[i].len() {
+            let c = std.text.decode_char(keys[i], at)
+            let code: u32 = c.c
+            if code >= 324 { fail bad_model("Invalid byte alphabet") }
+            token.push_byte(alphabet[code.to_u64()])
+            at += c.len
+        }
+        if token.len() == 1 { singles[token.view_of()[0].to_u64()] = id }
+        tokens[id] = move token
+        ids.insert(keys[i].clone(), id)
+    }
+    if singles.contains(std.u64.MAX) { fail bad_model("Incomplete byte alphabet") }
+    let merges = Map.with_capacity<u64, Merge>(base)
+    let lines = read_model_file("$dir/merges.txt")?
+    for line in lines.lines() {
+        if line.is_empty() || line.starts_with("#version: ") { continue }
+        let .Ok(parts) = (try std.text.split_once(line, " ")) else { fail bad_model("Invalid merge pair") }
+        let .Some(a) = ids.lookup_str(parts.before) else { fail bad_model("Missing left token") }
+        let .Some(b) = ids.lookup_str(parts.after) else { fail bad_model("Missing right token") }
+        let .Some(id) = ids.lookup_str("${parts.before}${parts.after}") else { fail bad_model("Missing merged token") }
+        let rank = merges.len()
+        merges.insert(pair(a, b), Merge { rank, id })
+    }
+    let config = read_model_file("$dir/tokenizer_config.json")?
+    let .Ok(json) = (try std.json.Value.parse(config)) else { fail bad_model("Invalid tokenizer config") }
+    let decoder = field(json, "added_tokens_decoder")
+    let specials: Vec<str> = []
+    let stops: Vec<u64> = [cfg.eos]
+    if !decoder.is_object() || base + decoder.len() > cfg.vocab { fail bad_model("Invalid added token table") }
+    for id in base..base+decoder.len() {
+        let .Some(piece) = field(field(decoder, "$id"), "content").as_str() else { fail bad_model("Missing special token") }
+        if piece.is_empty() { fail bad_model("Empty added token") }
+        if piece == "<|endoftext|>" || piece == "<|im_end|>" { stops.push(id) }
+        tokens.push(std.bytes.Bytes.from_vec(std.bytes.of_str(piece)))
+        specials.push(move piece)
+    }
+    if cfg.eos >= tokens.len() { fail bad_model("Missing EOS token") }
+    let unicode = unicode_tables()
+    unicode.include_marks = cfg.arch != .Qwen3
+    Tokenizer { unicode, tokens, singles, specials, merges, stops }
+}
+
+// Boundaries for Qwen's letter/mark, single number, punctuation, newline and
+// whitespace branches. Added tokens are split before applying the byte BPE.
+priv fn letter(u: Unicode, c: std.text.Char) -> bool {
+    let group = category(u, c)
+    group == 1 || group == 2
+}
+
+priv fn word_end(u: Unicode, s: str, start: u64, end: u64) -> u64 {
+    let d = std.text.decode_char(s, start)
+    let c = d.c
+    let pos = start + d.len
+    if c == 39 {
+        for suffix in ["s", "t", "re", "ve", "m", "ll", "d"] {
+            if pos + suffix.len() <= end && s.is_char_boundary(pos + suffix.len()) &&
+                std.text.eq_fold(s[pos..pos + suffix.len()], suffix) { return pos + suffix.len() }
+        }
+    }
+    if category(u, c) == 3 { return pos }
+    let next_letter = pos < end && letter(u, std.text.decode_char(s, pos).c)
+    if letter(u, c) || (c != 10 && c != 13 && next_letter) {
+        while pos < end {
+            let x = std.text.decode_char(s, pos)
+            if !letter(u, x.c) { break }
+            pos += x.len
+        }
+        return pos
+    }
+    let space = std.text.is_whitespace(c)
+    if !space || (c == 32 && pos < end && !std.text.is_whitespace(std.text.decode_char(s, pos).c) &&
+        category(u, std.text.decode_char(s, pos).c) == 0) {
+        while pos < end {
+            let x = std.text.decode_char(s, pos)
+            if std.text.is_whitespace(x.c) || category(u, x.c) != 0 { break }
+            pos += x.len
+        }
+        while pos < end && (s.byte(pos) == 10 || s.byte(pos) == 13) { pos += 1 }
+        return pos
+    }
+    let newline: u64 = if c == 10 || c == 13 { pos } else { 0 }
+    let last = start
+    while pos < end {
+        let x = std.text.decode_char(s, pos)
+        if !std.text.is_whitespace(x.c) { break }
+        last = pos
+        pos += x.len
+        if x.c == 10 || x.c == 13 { newline = pos }
+    }
+    if newline != 0 { newline } else if pos < end && last > start { last } else { pos }
+}
+
+// Long runs (a pasted URL, code, CJK, repeated punctuation) use a linked
+// list and a priority queue. Only the two neighbours change on each merge.
+@derive(Copy)
+priv struct Symbol { id: u64, prev: u64, next: u64 }
+
+priv fn enqueue(t: Tokenizer, word: [Symbol], i: u64, mut heap: std.BinaryHeap<u64>) {
+    if i >= word.len() || word[i].next >= word.len() { return }
+    if t.merges.lookup(pair(word[i].id, word[word[i].next].id)) is .Some(m) {
+        // Smallest rank first, breaking ties at the leftmost byte.
+        heap.push(std.u64.MAX - pair(m.rank, i))
+    }
+}
+
+priv fn merge_long(t: Tokenizer, bytes: [u8], mut out: Vec<u64>) {
+    let n = bytes.len()
+    let word = Vec.with_capacity<Symbol>(n)
+    let heap = std.BinaryHeap.new<u64>()
+    for i in 0..n {
+        let prev = if i == 0 { n } else { i - 1 }
+        word.push(Symbol { id: t.singles[bytes[i].to_u64()], prev, next: i + 1 })
+    }
+    for i in 0..n-1 { enqueue(t, word, i, mut heap) }
+    while heap.pop() is .Some(key) {
+        let candidate = std.u64.MAX - key
+        let i = candidate & 0xffffffff
+        let j = word[i].next
+        if j == n { continue }
+        let .Some(m) = t.merges.lookup(pair(word[i].id, word[j].id)) else { continue }
+        if m.rank != candidate >> 32 { continue }
+        let next = word[j].next
+        word[i].id = m.id
+        word[i].next = next
+        word[j].next = n
+        if next < n { word[next].prev = i }
+        enqueue(t, word, word[i].prev, mut heap)
+        enqueue(t, word, i, mut heap)
+    }
+    let at: u64 = 0
+    while at < n {
+        out.push(word[at].id)
+        at = word[at].next
+    }
+}
+
+priv fn bpe(t: Tokenizer, bytes: [u8], mut out: Vec<u64>) {
+    if bytes.len() > 32 { merge_long(t, bytes, mut out); return }
+    let start = out.len()
+    for b in bytes { out.push(t.singles[b.to_u64()]) }
+    while out.len() > start + 1 {
+        let best = Merge { rank: std.u64.MAX, id: 0 }
+        let at = start
+        for i in start..out.len() - 1 {
+            if t.merges.lookup(pair(out[i], out[i + 1])) is .Some(m) && m.rank < best.rank {
+                best = m
+                at = i
+            }
+        }
+        if best.rank == std.u64.MAX { break }
+        out[at] = best.id
+        let _ = out.remove(at + 1) ?? 0
+    }
+}
+
+priv fn encode(t: Tokenizer, raw: str) -> Vec<u64> {
+    encode_segment(t, nfc(t.unicode, raw), true)
+}
+
+priv fn encode_segment(t: Tokenizer, text: str, special: bool) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= text.len() {
+        let size: u64 = 0
+        let id: u64 = 0
+        if special && i < text.len() && text.byte(i) == '<' {
+            for j in 0..t.specials.len() {
+                if text.matches_at(i, t.specials[j]) {
+                    size = t.specials[j].len()
+                    id = t.tokens.len() - t.specials.len() + j
+                    break
+                }
+            }
+        }
+        if i == text.len() || size > 0 {
+            while start < i {
+                let end = word_end(t.unicode, text, start, i)
+                bpe(t, text[start..end], mut ids)
+                start = end
+            }
+            if size == 0 { break }
+            ids.push(id)
+            i += size
+            start = i
+        } else { i += 1 }
+    }
+    ids
+}

@@ -1,0 +1,90 @@
+namespace bloody_tokens
+
+priv fn upload_experts(mut g: Device, mut m: Matrix, data: [u8]) needs { Vk, std.Unsafe } fails { ModelError } {
+    let size = data.len()+m.data.len()
+    m.set = bind_storage(mut g, size, [])?
+    let buffer = g.buffers[g.buffers.len()-1]
+    if buffer.ptr == 0 { fail bad_model("Expert weights require mapped Vulkan memory") }
+    let _ = Vk.upload(buffer.ptr, data, data.len())
+    let _ = Vk.upload(buffer.ptr+data.len(), m.data.view_of(), m.data.len())
+    m.data = std.bytes.Bytes.new()
+}
+
+priv fn install_sparse(mut g: Device, c: Decoder) needs { Vk, std.Unsafe } fails { ModelError } {
+    let routes = c.experts.active+1
+    if c.experts.rank%256 != 0 || c.experts.count%32 != 0 || c.full.index.dim%32 != 0 {
+        fail bad_model("Vulkan requires 256-wide residual projections and 32-wide expert and index groups")
+    }
+    install(mut g, "embed_streams", stream_shader(c, .Embed))?
+    install(mut g, "inject", stream_shader(c, .Inject))?
+    install(mut g, "cached", stream_shader(c, .Cached))?
+    install(mut g, "mix_gate", mixer_gate_shader(c, true))?
+    install(mut g, "last_gate", mixer_gate_shader(c, false))?
+    install(mut g, "mix", mix_streams_shader(c))?
+    install(mut g, "lexical_input", lexical_input_shader(c))?
+    install(mut g, "lexical_gate", lexical_gate_shader(c))?
+    install(mut g, "lexical_conv", lexical_conv_shader(c))?
+    install(mut g, "route", route_shader(c))?
+    install(mut g, "experts_in", projection_kernel(c.hidden, 1, false, route_base(c), routes, false))?
+    install(mut g, "experts_out", projection_kernel(c.intermediate, 1, false, route_base(c), routes, true))?
+    install(mut g, "expert_sum", expert_sum_shader(c, false))?
+    if g.tiles {
+        install(mut g, "bucket", bucket_shader(c))?
+        install(mut g, "tile_map", tile_map_shader(c))?
+        install(mut g, "pack_up", expert_pack_shader(c, false))?
+        install(mut g, "pack_down", expert_pack_shader(c, true))?
+        install(mut g, "grouped_in", expert_gemm_shader(c, false))?
+        install(mut g, "grouped_out", expert_gemm_shader(c, true))?
+        install(mut g, "grouped_sum", expert_sum_shader(c, true))?
+    }
+}
+
+priv fn bind_mixer(mut g: Device, m: Mixer) -> u64 needs { Vk, std.Unsafe } fails { ModelError } {
+    let data = std.bytes.Bytes.new()
+    push_weights(mut data, m.norm)
+    bind_storage(mut g, data.len(), data.view_of())?
+}
+
+priv fn bind_lexical(mut g: Device, c: Decoder, lex: Lexical) -> u64 needs { Vk, std.Unsafe } fails { ModelError } {
+    let data = std.bytes.Bytes.new()
+    push_weights(mut data, lex.key)
+    push_weights(mut data, lex.query)
+    push_weights(mut data, lex.norm)
+    let taps = c.lexical.taps
+    let w = mixer_width(c)
+    for j in 0..taps {
+        for i in 0..w { data.push_u32_le(lex.conv[i*taps+j].to_bits()) }
+    }
+    bind_storage(mut g, data.len()+4*w*(taps-1)*3*g.slots, data.view_of())?
+}
+
+priv fn record_mixer(g: Device, cmd: u64, c: Decoder, m: Mixer, set: u64, n: u64, mode: str, inject: bool)
+    needs { Vk } fails { ModelError } {
+    dispatch(g, cmd, mode, set, c.experts.streams, n)?
+    record_matrix(g, cmd, m.down, n)?
+    dispatch(g, cmd, if inject { "mix_gate" } else { "last_gate" }, set, c.experts.rank/32, n)?
+    record_matrix(g, cmd, m.up, n)?
+    dispatch(g, cmd, "mix", set, c.hidden/32, n)?
+}
+
+priv fn record_experts(g: Device, cmd: u64, c: Decoder, b: Block, router: Matrix, n: u64)
+    needs { Vk } fails { ModelError } {
+    let jobs = n*(c.experts.active+1)
+    record_matrix(g, cmd, router, n)?
+    dispatch(g, cmd, "route", router.set, n, 1)?
+    if g.tiles && n >= 32 {
+        let tiles = expert_tiles(c, n)
+        dispatch(g, cmd, "bucket", router.set, c.experts.count+1, 1)?
+        dispatch(g, cmd, "tile_map", router.set, c.experts.count+1, 1)?
+        dispatch(g, cmd, "pack_up", router.set, c.hidden/64, jobs)?
+        dispatch(g, cmd, "grouped_in", b.proj.set, b.proj.rows/EXPERT_COLS, tiles)?
+        dispatch(g, cmd, "pack_down", router.set, c.intermediate/64, tiles*16)?
+        dispatch(g, cmd, "grouped_out", b.out.set, b.out.rows/EXPERT_COLS, tiles)?
+        dispatch(g, cmd, "grouped_sum", router.set, c.hidden/32, n)?
+        return
+    }
+    dispatch(g, cmd, "experts_in", b.proj.set, b.proj.rows/4, jobs)?
+    dispatch(g, cmd, "swiglu", router.set, c.intermediate/32, jobs)?
+    dispatch(g, cmd, "experts_out", b.out.set, b.out.rows/4, jobs)?
+    dispatch(g, cmd, "expert_sum", router.set, c.hidden/32, n)?
+}

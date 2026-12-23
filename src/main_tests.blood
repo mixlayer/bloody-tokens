@@ -1,0 +1,23 @@
+namespace bloody_tokens
+
+test "CLI defaults to chat and HTTP requires a port" {
+    let chat = cli.parse<Cli>([])?
+    assert chat.serve.is_none()
+    assert cli.parse<Cli>(["--device", "cpu"])?.serve.is_none()
+    assert cli.parse<Cli>(["--serve", "8080"])?.serve == .Some(8080)
+    assert cli.parse<Cli>(["--serve=0"])?.serve == .Some(0)
+    assert cli.parse<Cli>(["--port", "1234"])?.serve == .Some(1234)
+    assert (try cli.parse<Cli>(["--serve"])).is_err()
+    assert (try cli.parse<Cli>(["--serve", "65536"])).is_err()
+    assert (try cli.parse<Cli>(["--serve", "1", "--port", "2"])).is_err()
+}
+
+test "CLI rejects an invalid device before accessing the model" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.push_arg("--device")
+            std.sys.Env.Test.push_arg("invalid")
+            assert main() == 2
+        }
+    }
+}

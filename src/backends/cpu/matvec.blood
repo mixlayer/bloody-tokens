@@ -1,0 +1,121 @@
+namespace bloody_tokens
+
+@inline(always)
+priv fn low(q: [u32; 4]) -> simd<f32, 4> {
+    std.simd.f32x4.from_array([
+        std.f32.from_bits(q[0] << 16), std.f32.from_bits(q[1] << 16),
+        std.f32.from_bits(q[2] << 16), std.f32.from_bits(q[3] << 16),
+    ])
+}
+
+@inline(always)
+priv fn high(q: [u32; 4]) -> simd<f32, 4> {
+    std.simd.f32x4.from_array([
+        std.f32.from_bits(q[0] & 0xffff0000), std.f32.from_bits(q[1] & 0xffff0000),
+        std.f32.from_bits(q[2] & 0xffff0000), std.f32.from_bits(q[3] & 0xffff0000),
+    ])
+}
+
+// All Qwen matrix widths are multiples of eight. Load 16 bytes per iteration,
+// widen both halves of each BF16 pair, and accumulate in independent FP32 lanes.
+@overflow(wrap)
+priv fn dot_bf16(w: [u8], x: [f32]) -> f32 {
+    let a = std.simd.f32x4.splat(0.0)
+    let b = a
+    let i: u64 = 0
+    while i < x.len() {
+        let q = std.simd.u32x4.load(w, 2 * i).to_array()
+        a = std.simd.f32x4.fma(low(q), std.simd.f32x4.load_slice(x, i), a)
+        b = std.simd.f32x4.fma(high(q), std.simd.f32x4.load_slice(x, i + 4), b)
+        i += 8
+    }
+    (a + b).reduce_add()
+}
+
+// Two or four positions reuse the same weight load. Keeping both halves
+// separate also preserves the accumulation order used during decode.
+@overflow(wrap)
+priv fn dot_batch(w: [u8], x: [f32], width: u64, mut result: [f32]) {
+    if result.len() != 2 && result.len() != 4 {
+        for j in 0..result.len() { result[j] = dot_bf16(w, x[j*width..(j+1)*width]) }
+        return
+    }
+    let a = std.simd.f32x4.splat(0.0)
+    let b = a
+    let c = a
+    let d = a
+    let e = a
+    let f = a
+    let g = a
+    let h = a
+    let i: u64 = 0
+    while i < width {
+        let q = std.simd.u32x4.load(w, i * 2).to_array()
+        let lo = low(q)
+        let hi = high(q)
+        a = std.simd.f32x4.fma(lo, std.simd.f32x4.load_slice(x, i), a)
+        b = std.simd.f32x4.fma(hi, std.simd.f32x4.load_slice(x, i+4), b)
+        c = std.simd.f32x4.fma(lo, std.simd.f32x4.load_slice(x, width+i), c)
+        d = std.simd.f32x4.fma(hi, std.simd.f32x4.load_slice(x, width+i+4), d)
+        if result.len() == 4 {
+            e = std.simd.f32x4.fma(lo, std.simd.f32x4.load_slice(x, 2*width+i), e)
+            f = std.simd.f32x4.fma(hi, std.simd.f32x4.load_slice(x, 2*width+i+4), f)
+            g = std.simd.f32x4.fma(lo, std.simd.f32x4.load_slice(x, 3*width+i), g)
+            h = std.simd.f32x4.fma(hi, std.simd.f32x4.load_slice(x, 3*width+i+4), h)
+        }
+        i += 8
+    }
+    result[0] = (a + b).reduce_add()
+    result[1] = (c + d).reduce_add()
+    if result.len() == 4 {
+        result[2] = (e + f).reduce_add()
+        result[3] = (g + h).reduce_add()
+    }
+}
+
+priv fn pack_cpu_input(x: [f32]) -> Vec<f32> {
+    // Interleave the small activation once, avoiding a shuffle per weight vector.
+    let packed = zeros(x.len())
+    for j in 0..x.len()/8 {
+        let pos = j * 8
+        for k in 0..4 {
+            packed[pos+k] = x[pos+2*k]
+            packed[pos+4+k] = x[pos+2*k+1]
+        }
+    }
+    packed
+}
+
+@overflow(wrap)
+priv fn cpu_mv(w: [u8], x: [f32], mut y: [f32], width: u64, threads: u64) needs { std.tasks.Tasks } {
+    let packed = pack_cpu_input(x)
+    let stride = width * 2
+    let batch = x.len() / width
+    let count = y.len() / batch
+    let tile = std.num.max(32, (count + threads - 1) / threads)
+    if batch > 1 {
+        let tmp = zeros(y.len())
+        std.tasks.par_for_chunks_mut<f32>(mut tmp.view_of_mut(), tile * batch) { index, mut rows =>
+            for row in 0..rows.len()/batch {
+                let pos = (index * tile + row) * stride
+                dot_batch(w[pos..pos + stride], packed.view_of(), width, mut rows[row*batch..(row+1)*batch])
+            }
+        }
+        for i in 0..count {
+            for j in 0..batch { y[j * count + i] = tmp[i * batch + j] }
+        }
+        return
+    }
+    std.tasks.par_for_chunks_mut<f32>(mut y, tile) { index, mut rows =>
+        for row in 0..rows.len() {
+            let pos = (index * tile + row) * stride
+            rows[row] = dot_bf16(w[pos..pos + stride], packed.view_of())
+        }
+    }
+}
+
+priv fn cpu_project(threads: u64, m: Matrix, x: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let y = zeros(m.rows * (x.len() / m.cols))
+    cpu_mv(m.data.view_of(), x, mut y.view_of_mut(), m.cols, threads)
+    y
+}

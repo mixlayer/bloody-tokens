@@ -1,0 +1,48 @@
+namespace bloody_tokens
+
+@derive(Copy)
+priv struct TokenContext { last: u64 = 0, prior: u64 = 0 }
+
+priv fn ngram_rows(lex: Lexical, files: [std.ReadMap], mut past: TokenContext, eos: u64,
+    tokens: [u64], mut out: [f32]) {
+    let heads = lex.sizes.len()
+    let width = lex.shards[0].cols
+    let rows = lex.shards[0].rows
+    for pos in 0..tokens.len() {
+        let id = tokens[pos]
+        let pair = (id*lex.multipliers[0]) ^ (past.last*lex.multipliers[1])
+        let triple = pair ^ (past.prior*lex.multipliers[2])
+        for head in 0..heads {
+            let hash = if head < heads/2 { pair } else { triple }
+            let row = lex.offsets[head] + hash%lex.sizes[head]
+            let shard = lex.shards[row/rows]
+            let data = tensor_data(files, shard)
+            let start = (row%rows)*width
+            let at = (pos*heads+head)*width
+            for j in 0..width { out[at+j] = bf16(data, start+j) }
+        }
+        past.prior = if id == eos { eos } else { past.last }
+        past.last = id
+    }
+}
+
+priv fn lexical_inputs(net: Network, files: [std.ReadMap], mut state: Cursor, pos: u64, tokens: [u64]) -> Vec<f32> {
+    let .Some(lex) = net.stack.lexical else { return [] }
+    let h = net.config.hidden
+    let eos = net.config.eos
+    let blank = TokenContext { last: eos, prior: eos }
+    let out = zeros(tokens.len()*h)
+    if state.group.is_empty() {
+        if pos == 0 { state.previous = blank }
+        ngram_rows(lex, files, mut state.previous, eos, tokens, mut out.view_of_mut())
+    } else {
+        let stride = tokens.len()/state.group.len()
+        for i in 0..state.group.len() {
+            let start = i*stride
+            let end = start+state.group[i].count
+            if state.group[i].pos == 0 { state.group[i].previous = blank }
+            ngram_rows(lex, files, mut state.group[i].previous, eos, tokens[start..end], mut out.slice_mut(start*h, end*h))
+        }
+    }
+    out
+}

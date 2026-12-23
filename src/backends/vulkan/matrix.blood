@@ -1,0 +1,53 @@
+namespace bloody_tokens
+
+// VkCooperativeMatrixPropertiesKHR is a 56-byte record on Linux LP64.
+// Query the exact tile and component types before enabling the fast path.
+priv fn supports_tiles(g: Device, physical: u64) -> bool needs { Vk, VkExtension, std.Unsafe } {
+    let p = g.scratch
+    let bf = record(p+512, [1000141000, 0, 0, 0])
+    let coop = record(p+544, [1000506000, bf, 0])
+    let memory = record(p+576, [1000211000, coop, 0, 0])
+    Vk.features(physical, record(p, [1000059000, memory]))
+    let features = std.ffi.MutPtr.from_raw<u32>(bf)
+    if features.read_at(4) == 0 || features.read_at(6) == 0 ||
+        features.read_at(12) == 0 || features.read_at(20) == 0 { return false }
+    let query = Vk.proc(g.instance, c"vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR")
+    if query == 0 { return false }
+    let count = std.ffi.MutPtr.from_raw<u32>(p)
+    count.write_at(0, 0)
+    if VkExtension.matrix_properties(query, physical, p, 0) != 0 { return false }
+    let n = count.read_at(0).to_u64()
+    if n == 0 || n > 1024 { return false }
+    for i in 0..n { let _ = record(p+64+i*56, [1000506001, 0]) }
+    if VkExtension.matrix_properties(query, physical, p, p+64) != 0 { return false }
+    for i in 0..count.read_at(0).to_u64() {
+        let t = std.ffi.MutPtr.from_raw<u32>(p+64+i*56)
+        if t.read_at(4) == 16 && t.read_at(5) == 16 && t.read_at(6) == 16 &&
+            t.read_at(7) == 1000141000 && t.read_at(8) == 1000141000 &&
+            t.read_at(9) == 1 && t.read_at(10) == 1 && t.read_at(11) == 0 && t.read_at(12) == 3 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn create_compute_device(mut g: Device, physical: u64, family: u64) needs { Vk, VkExtension, std.Unsafe } fails { ModelError } {
+    let p = g.scratch
+    let tiles = supports_tiles(g, physical)
+    let priority = record(p+64, [0x3f800000])
+    let queue = record(p, [2, 0, pack(0, family), 1, priority])
+    if tiles {
+        let bf = record(p+128, [1000141000, 0, 1, 1])
+        let coop = record(p+160, [1000506000, bf, 1])
+        let memory = record(p+192, [1000211000, coop, 1, 0])
+        let name1 = c"VK_KHR_cooperative_matrix"
+        let name2 = c"VK_KHR_shader_bfloat16"
+        let name3 = c"VK_KHR_vulkan_memory_model"
+        let names = record(p+224, [name1.as_ptr(), name2.as_ptr(), name3.as_ptr()])
+        if Vk.device(physical, [3, memory, pack(0, 1), queue, 0, 0, 3, names, 0], 0, mut g.device) == 0 {
+            g.tiles = true
+            return
+        }
+    }
+    vk_ok(Vk.device(physical, [3, 0, pack(0, 1), queue, 0, 0, 0, 0, 0], 0, mut g.device), "CreateDevice")?
+}

@@ -1,0 +1,137 @@
+namespace bloody_tokens
+
+priv fn stream_norm(x: [f32], w: [f32], h: u64, eps: f32) -> Vec<f32> {
+    let y = zeros(x.len())
+    for i in 0..x.len()/h {
+        let p = i*h
+        let row = x[p..p+h]
+        let scale: f32 = 1.0 / (dot(row, row)/h.to_f32()+eps).sqrt()
+        for j in 0..h { y[p+j] = row[j]*scale*w[(p+j)%w.len()] }
+    }
+    y
+}
+
+// A learned low-rank gate mixes the normalized streams for each branch.
+// Only the branch output is added back into the unnormalized streams.
+priv fn cpu_mix(threads: u64, cfg: Decoder, x: [f32], m: Mixer, inject: bool) -> (Vec<f32>, Vec<f32>)
+    needs { std.tasks.Tasks } {
+    let c = cfg.experts
+    let w = mixer_width(cfg)
+    let n = x.len()/w
+    let norm = stream_norm(x, m.norm, cfg.hidden, cfg.epsilon)
+    let down = cpu_project(threads, m.down, norm)
+    let gates = zeros(n*c.streams)
+    let low = zeros(n*c.rank)
+    for t in 0..n {
+        let p = t*m.down.rows
+        for j in 0..c.rank { low[t*c.rank+j] = silu(down[p+j]/c.streams.to_f32()) }
+        if inject {
+            for j in 0..c.streams { gates[t*c.streams+j] = 2.0*sigmoid(down[p+c.rank+j]/c.streams.to_f32()) }
+        }
+    }
+    let up = cpu_project(threads, m.up, low)
+    let y = zeros(n*cfg.hidden)
+    for i in 0..x.len() { y[i/w*cfg.hidden+i%cfg.hidden] += norm[i]*sigmoid(up[i])/c.streams.to_f32() }
+    (y, gates)
+}
+
+@derive(Copy)
+priv struct Route { expert: u64, weight: f32 }
+
+priv fn route(logits: [f32], m: ExpertSpec) -> Vec<Route> {
+    let routes: Vec<Route> = []
+    for i in 0..m.count {
+        let at = routes.len()
+        while at > 0 && logits[i] > routes[at-1].weight { at -= 1 }
+        if at >= m.active { continue }
+        routes.insert(at, Route { expert: i, weight: logits[i] }) ?? ()
+        if routes.len() > m.active { routes.truncate(m.active) }
+    }
+    let peak = routes[0].weight
+    let sum: f32 = 0.0
+    for r in mut routes { r.weight = (r.weight-peak).exp(); sum += r.weight }
+    for r in mut routes { r.weight /= sum }
+    routes.push(Route { expert: m.count, weight: sigmoid(logits[m.count]) })
+    routes
+}
+
+priv fn cpu_experts(threads: u64, m: Matrix, files: [std.ReadMap], routes: [Route], x: [f32], down: bool) -> Vec<f32>
+    needs { std.tasks.Tasks } {
+    let .Some(t) = m.source else { return [] }
+    let experts = tensor_data(files, t)
+    let shared = m.data.view_of()
+    let packed = pack_cpu_input(x)
+    let y = zeros(routes.len()*m.rows)
+    let tile = std.num.max(32, (y.len()+threads-1)/threads)
+    let stride = 2*m.cols
+    std.tasks.par_for_chunks_mut<f32>(mut y.view_of_mut(), tile) { index, mut chunk =>
+        for j in 0..chunk.len() {
+            let i = index*tile+j
+            let r = i/m.rows
+            let e = routes[r].expert
+            let row = i%m.rows
+            let start = if down { r*m.cols } else { 0 }
+            let input = packed.view_of()[start..start+m.cols]
+            if e == t.groups {
+                chunk[j] = dot_bf16(shared[row*stride..(row+1)*stride], input)
+            } else {
+                let offset = (e*m.rows+row)*stride
+                chunk[j] = dot_bf16(experts[offset..offset+stride], input)
+            }
+        }
+    }
+    y
+}
+
+priv fn cpu_sparse(threads: u64, cfg: Decoder, b: Block, router: Matrix, files: [std.ReadMap], x: [f32]) -> Vec<f32>
+    needs { std.tasks.Tasks } {
+    let logits = cpu_project(threads, router, x)
+    let y = zeros(x.len())
+    let f = cfg.intermediate
+    for t in 0..x.len()/cfg.hidden {
+        let routes = route(logits.view_of()[t*router.rows..(t+1)*router.rows], cfg.experts)
+        let a = cpu_experts(threads, b.proj, files, routes, x[t*cfg.hidden..(t+1)*cfg.hidden], false)
+        let mid = zeros(routes.len()*f)
+        for r in 0..routes.len() {
+            for k in 0..f { mid[r*f+k] = silu(a[2*r*f+k])*a[2*r*f+f+k] }
+        }
+        let out = cpu_experts(threads, b.out, files, routes, mid, true)
+        let dst = y.slice_mut(t*cfg.hidden, (t+1)*cfg.hidden)
+        for r in 0..routes.len() {
+            add_weighted(mut dst, out.view_of()[r*cfg.hidden..(r+1)*cfg.hidden], routes[r].weight)
+        }
+    }
+    y
+}
+
+priv fn cpu_lexical(threads: u64, cfg: Decoder, lex: Lexical, features: [f32], mut x: [f32], mut history: Vec<f32>)
+    needs { std.tasks.Tasks } {
+    let h = cfg.hidden
+    let w = mixer_width(cfg)
+    let taps = cfg.lexical.taps
+    let size = w*(taps-1)*3
+    if history.is_empty() { history = zeros(size) }
+    let query = stream_norm(x, lex.query, h, cfg.epsilon)
+    let kv = cpu_project(threads, lex.projection, features)
+    for t in 0..x.len()/w {
+        let base = t*(w+h)
+        let key = stream_norm(kv.view_of()[base..base+w], lex.key, h, cfg.epsilon)
+        let values = zeros(w)
+        for r in 0..cfg.experts.streams {
+            let at = r*h
+            let q = t*w+at
+            let z = dot(query.view_of()[q..q+h], key.view_of()[at..at+h])/h.to_f32().sqrt()
+            let root = std.num.max(z.abs(), 1.0e-6).sqrt()
+            let scale = sigmoid(if z < 0.0 { -root } else if z > 0.0 { root } else { 0.0 })
+            for j in 0..h { values[at+j] = scale*kv[base+w+j] }
+        }
+        let norm = stream_norm(values, lex.norm, h, cfg.epsilon)
+        for j in 0..w {
+            let sum = norm[j]*lex.conv[j*taps+taps-1]
+            for k in 0..taps-1 { sum += history[k*3*w+j]*lex.conv[j*taps+k] }
+            x[t*w+j] += values[j]+silu(sum)
+        }
+        for j in 0..size-w { history[j] = history[j+w] }
+        for j in 0..w { history[size-w+j] = norm[j] }
+    }
+}

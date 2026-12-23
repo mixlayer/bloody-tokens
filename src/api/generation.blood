@@ -1,0 +1,121 @@
+namespace bloody_tokens
+
+priv struct Job {
+    prompt: Vec<u64>,
+    cache: Cursor,
+    pos: u64 = 0,
+    token: u64 = 0,
+    seed: u32,
+    speculate: bool,
+    depth: u64 = 1,
+    drafted: u64 = 0,
+    drafts: [u64; 3] = [0, 0, 0],
+    predictor: Cursor = Cursor {},
+    prefill_hidden: Vec<f32> = [],
+    generation: Generation,
+    pending: std.bytes.Bytes = std.bytes.Bytes.new(),
+    ready: bool = false,
+    collect_until: u64 = 0,
+    done: bool = false,
+}
+
+priv fn new_job(args: Cli, cfg: Decoder, opts: Options, move ids: Vec<u64>, slot: u64, ns: i64) -> Job {
+    let gen = generation(opts, ids.len(), ns)
+    Job {
+        depth: if args.device == "gpu" { args.mtp_steps.to_u64() } else { 1 },
+        prompt: move ids, cache: Cursor { slot }, predictor: Cursor { slot }, generation: move gen,
+        speculate: cfg.predictor && opts.temperature == 0.0 && opts.max_output_tokens > 1,
+        seed: (ns.to_u64() & 0xffffffff).to_u32(),
+    }
+}
+
+priv fn emit_token(tok: Tokenizer, mut job: Job, token: u64, mut out: std.bytes.Bytes) -> bool {
+    if tok.stops.contains(token) || token >= tok.tokens.len() {
+        finish(mut job.generation, token >= tok.tokens.len(), mut out)
+        return false
+    }
+    job.token = token
+    job.generation.count += 1
+    append_text(mut job.generation, tok.tokens[token].view_of(), false, mut out)
+    if job.generation.count == job.generation.response.max_output_tokens {
+        finish(mut job.generation, false, mut out)
+        return false
+    }
+    true
+}
+
+priv fn progress(net: Network, tok: Tokenizer, mut job: Job, mut out: std.bytes.Bytes) -> http.PullStep needs { Backend } {
+    if job.generation.format == .Events && job.generation.sequence == 0 {
+        start_events(mut job.generation, mut out)
+        return .Wait
+    }
+    // Return the first text as soon as the target has scored it. Preparing
+    // the next draft can run on the next pull, after the socket write.
+    if !job.prefill_hidden.is_empty() {
+        let count = job.prefill_hidden.len()/net.config.hidden
+        let start = job.pos-count
+        let next: Vec<u64> = []
+        for i in start+1..job.pos { next.push(job.prompt[i]) }
+        next.push(job.token)
+        job.drafts = draft_tokens(net, mut job.predictor, start, job.prefill_hidden, next, job.drafted)
+        job.prefill_hidden = []
+        if Backend.failed() { finish(mut job.generation, true, mut out); return .Done }
+    }
+    let pos = job.pos
+    let prefill = pos < job.prompt.len()
+    let verify = !prefill && job.speculate && job.drafted > 0
+    let n: u64 = if verify { job.drafted+1 } else { 1 }
+    if prefill {
+        let remaining = job.prompt.len() - pos
+        n = std.num.min(remaining, Backend.prefill_size())
+    }
+    let decode = [job.token, job.drafts[0], job.drafts[1], job.drafts[2]]
+    let tokens = if prefill { job.prompt.view_of()[pos..pos+n] } else { decode[0..n] }
+    let hidden = forward(net, mut job.cache, pos, tokens, verify)
+    job.pos += n
+    if job.pos < job.prompt.len() {
+        if job.speculate && net.predictor is .Some(p) {
+            let next = job.prompt.view_of()[pos+1..pos+n+1]
+            let _ = predict_hidden(net, p, mut job.predictor, pos, hidden, next)
+        }
+        if Backend.failed() { finish(mut job.generation, true, mut out); return .Done }
+        return .Wait
+    }
+    // Only the last prompt position needs vocabulary logits. For speculation
+    // the main model scores the confirmed token and all drafts together.
+    let start = if verify { 0 } else { hidden.len() - net.config.hidden }
+    let ids = choose(net, hidden.view_of()[start..hidden.len()], net.norm, options_for(job))
+    if Backend.failed() { finish(mut job.generation, true, mut out); return .Done }
+    if !accept(tok, mut job, ids, verify, mut out) { return .Done }
+    if !job.speculate { return .Wait }
+    let left = job.generation.response.max_output_tokens - job.generation.count
+    job.drafted = if left >= 4 && job.depth == 3 { 3 } else if left >= 2 { 1 } else { 0 }
+    if job.drafted == 0 { return .Wait }
+    if prefill {
+        job.prefill_hidden = move hidden
+        return .Wait
+    }
+    let kept = job.pos-pos
+    let confirmed = hidden.view_of()[0..kept*net.config.hidden]
+    job.drafts = draft_tokens(net, mut job.predictor, pos, confirmed, ids.view_of()[0..kept], job.drafted)
+    if Backend.failed() { finish(mut job.generation, true, mut out); return .Done }
+    .Wait
+}
+
+priv fn accept(tok: Tokenizer, mut job: Job, ids: [u64], verify: bool, mut out: std.bytes.Bytes) -> bool {
+    for i in 0..ids.len() {
+        if !emit_token(tok, mut job, ids[i], mut out) { return false }
+        if verify && i+1 < ids.len() && ids[i] != job.drafts[i] {
+            for _ in i+1..ids.len() { rollback(mut job.cache); job.pos -= 1 }
+            break
+        }
+    }
+    true
+}
+
+priv fn options_for(job: Job) -> Sampling {
+    Sampling {
+        temperature: job.generation.response.temperature.to_f32(), top_p: job.generation.response.top_p.to_f32(),
+        seed: job.seed, step: job.generation.count.to_u32(),
+    }
+}

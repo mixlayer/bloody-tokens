@@ -1,0 +1,147 @@
+namespace bloody_tokens
+
+@derive(Copy, Eq)
+priv enum OutputFormat { Json, Events, Text }
+
+priv struct Options {
+    model: str = "",
+    instructions: Option<str> = .None,
+    format: OutputFormat = .Json,
+    max_output_tokens: u64 = 512,
+    explicit_limit: bool = false,
+    temperature: f64 = 0.0,
+    top_p: f64 = 1.0,
+}
+
+priv struct Invalid {
+    param: str,
+    message: str,
+}
+
+priv fn invalid(param: str, message: str) -> Invalid {
+    Invalid { param: param.clone(), message: message.clone() }
+}
+
+priv fn content_text(content: std.json.Value) -> str fails { Invalid } {
+    if content.as_str() is .Some(text) { return text }
+    if !content.is_array() || content.len() == 0 {
+        fail invalid("input", "Expected a text string or an array of text parts.")
+    }
+    let text: str = ""
+    for i in 0..content.len() {
+        let .Some(part) = content.at_view(i) else { fail invalid("input", "Invalid content part.") }
+        let kind = field(part, "type").as_str() ?? ""
+        if kind != "input_text" && kind != "output_text" {
+            fail invalid("input", "Only input_text and output_text parts are supported.")
+        }
+        let .Some(value) = field(part, "text").as_str() else { fail invalid("input", "Missing text in content part.") }
+        text.push(value)
+    }
+    text
+}
+
+priv struct Turn { role: str, content: str }
+
+priv fn conversation(input: std.json.Value, instructions: Option<str>) -> Vec<Turn> fails { Invalid } {
+    let system: str = instructions ?? ""
+    let turns: Vec<Turn> = []
+    let has_user = false
+    if input.as_str() is .Some(text) {
+        turns.push(Turn { role: "user", content: text })
+        has_user = true
+    } else if input.is_array() {
+        for i in 0..input.len() {
+            let .Some(msg) = input.at_view(i) else { fail invalid("input", "Invalid message.") }
+            let kind = field(msg, "type")
+            if !kind.is_null() && kind.as_str() != .Some("message") {
+                fail invalid("input", "Only message items are supported.")
+            }
+            let role = field(msg, "role").as_str() ?? ""
+            let text = content_text(field(msg, "content"))?
+            if role == "system" || role == "developer" {
+                if !turns.is_empty() { fail invalid("input", "Put system and developer messages first.") }
+                if !system.is_empty() { system.push("\n") }
+                system.push(text)
+            } else if role == "user" || role == "assistant" {
+                if role == "user" { has_user = true }
+                turns.push(Turn { role, content: text })
+            } else {
+                fail invalid("input", "Unknown message role.")
+            }
+        }
+    }
+    if !has_user { fail invalid("input", "Supply text or messages including a user message.") }
+    if !system.is_empty() { turns.insert(0, Turn { role: "system", content: system.clone() }) ?? () }
+    turns
+}
+
+priv fn parse_request(id: str, body: [u8]) -> (Options, Vec<Turn>) fails { Invalid } {
+    let .Ok(v) = (try std.json.Value.parse_bytes(body)) else { fail invalid("body", "Invalid JSON.") }
+    if !v.is_object() { fail invalid("body", "Expected a JSON object.") }
+    let opts = Options { model: id.clone() }
+    if v.get_view("model") is .Some(model) {
+        let name = model.as_str() ?? ""
+        if !std.text.eq_fold(name, id) && !std.text.eq_fold(name, std.path.file_name(id) ?? id) {
+            fail invalid("model", "This server hosts $id.")
+        }
+        opts.model = name
+    }
+    if v.get_view("instructions") is .Some(ins) && !ins.is_null() {
+        if !ins.is_str() { fail invalid("instructions", "Expected a string.") }
+        opts.instructions = ins.as_str()
+    }
+    if v.get_view("stream") is .Some(stream) {
+        let .Some(b) = stream.as_bool() else { fail invalid("stream", "Expected a boolean.") }
+        if b { opts.format = .Events }
+    }
+    if v.get_view("max_output_tokens") is .Some(n) {
+        let limit = n.as_u64() ?? 0
+        if limit == 0 || limit > 262144 { fail invalid("max_output_tokens", "Expected a positive integer up to 262144.") }
+        opts.max_output_tokens = limit
+        opts.explicit_limit = true
+    }
+    if v.get_view("temperature") is .Some(t) {
+        opts.temperature = t.as_f64() ?? -1.0
+        if opts.temperature < 0.0 || opts.temperature > 2.0 { fail invalid("temperature", "Expected a number from 0 to 2.") }
+    }
+    if v.get_view("top_p") is .Some(p) {
+        opts.top_p = p.as_f64() ?? -1.0
+        if opts.top_p <= 0.0 || opts.top_p > 1.0 { fail invalid("top_p", "Expected a number in (0, 1].") }
+    }
+    if v.get_view("tools") is .Some(tools) && (!tools.is_array() || tools.len() > 0) {
+        fail invalid("tools", "Function calls and hosted tools are unavailable.")
+    }
+    for key in ["previous_response_id", "conversation"] {
+        if !field(v, key).is_null() { fail invalid(key, "Responses are stateless. Send message history in input.") }
+    }
+    for key in ["store", "background"] {
+        let value = field(v, key)
+        if !value.is_null() && value.as_bool() != .Some(false) {
+            fail invalid(key, "Only false is supported for $key.")
+        }
+    }
+    let choice = field(v, "tool_choice")
+    if !choice.is_null() && choice.as_str() != .Some("none") && choice.as_str() != .Some("auto") {
+        fail invalid("tool_choice", "Tool calls are unavailable.")
+    }
+    let reasoning = field(v, "reasoning")
+    if !reasoning.is_null() && (!reasoning.is_object() || field(reasoning, "effort").as_str() != .Some("none")) {
+        fail invalid("reasoning", "Only reasoning effort none is supported.")
+    }
+    let config = field(v, "text")
+    if !config.is_null() && !config.is_object() { fail invalid("text", "Expected a text format object.") }
+    let format = field(config, "format")
+    if !format.is_null() && field(format, "type").as_str() != .Some("text") {
+        fail invalid("text.format", "Only plain text output is supported.")
+    }
+    let turns = conversation(field(v, "input"), opts.instructions)?
+    (opts, turns)
+}
+
+priv fn fit_context(mut opts: Options, input: u64, context: u64) -> bool {
+    if input >= context { return false }
+    if opts.max_output_tokens <= context - input { return true }
+    if opts.explicit_limit { return false }
+    opts.max_output_tokens = context - input
+    true
+}

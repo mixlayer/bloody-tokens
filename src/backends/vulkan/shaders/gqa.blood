@@ -1,0 +1,203 @@
+namespace bloody_tokens
+
+// Each query is split across independent subgroups. An online softmax
+// keeps only (peak, mass, weighted values), independent of context length.
+priv const PARTS: u64 = 16
+priv const PREFILL_PARTS: u64 = 4
+
+priv fn attention_heads(f: FullSpec) -> u64 {
+    if f.kv_heads == 0 { return 1 }
+    let group = f.heads/f.kv_heads
+    if group%4 == 0 { 4 } else if group%2 == 0 { 2 } else { 1 }
+}
+
+priv fn kv_offset(hidden: u64, f: FullSpec) -> u64 { hidden + 2*f.dim + f.rotary/2 + 2*f.index.dim }
+priv fn cache_width(f: FullSpec) -> u64 { 2*full_kv(f) + f.index.dim }
+priv fn cache_base(mut s: Spirv, hidden: u64, f: FullSpec, slot: u32) -> u32 {
+    s.index(s.times(slot, s.param(0)), cache_width(f), s.u(kv_offset(hidden, f)))
+}
+
+priv fn partial_offset(f: FullSpec) -> u64 { GPU_BATCH*full_rows(f) }
+priv fn partial_stride(f: FullSpec, parts: u64) -> u64 { parts * (f.dim+2) }
+priv fn selection_offset(f: FullSpec) -> u64 { partial_offset(f) + GPU_BATCH*f.heads*partial_stride(f, if attention_heads(f) > 1 { PREFILL_PARTS } else { PARTS }) }
+
+priv fn full_scratch(f: FullSpec) -> u64 {
+    selection_offset(f) + GPU_BATCH*(f.index.budget/std.num.max(1, f.index.ratio))
+}
+
+priv fn normalize_rotate(mut s: Spirv, f: FullSpec, hidden: u64, eps: f32, pos: u32, weight: u64, mut values: Vec<u32>) {
+    let d = values.len()*32
+    let half = f.rotary/2
+    let sum = s.f(0.0)
+    for v in values { sum = s.add(sum, s.mul(v, v)) }
+    let scale = s.rms(sum, d, eps)
+    for j in 0..d/32 {
+        let w = s.read(STATE, s.offset(s.lane, weight + j*32))
+        values[j] = s.mul(s.mul(values[j], scale), w)
+    }
+    let position = s.value(112, 4, [pos])
+    for j in 0..half/32 {
+        let freq = s.read(STATE, s.offset(s.lane, hidden + 2*f.dim + j*32))
+        let phase = s.mul(position, freq)
+        let cos = s.math(14, phase)
+        let sin = s.math(13, phase)
+        let x = values[j]
+        let y = values[j+half/32]
+        values[j] = s.sub(s.mul(x, cos), s.mul(y, sin))
+        values[j+half/32] = s.add(s.mul(x, sin), s.mul(y, cos))
+    }
+}
+
+// Q and K use their own RMSNorm. The key pass also appends the unmodified
+// values. Text has one position for all rotary axes.
+priv fn rotary_shader(hidden: u64, f: FullSpec, eps: f32, key: bool) -> Vec<u32> {
+    let s = compute_shader()
+    let stride = s.param(1)
+    let seq = s.sequence(s.quot(s.y, stride))
+    let row_in_seq = s.rem(s.y, stride)
+    let active = s.when(s.lt(row_in_seq, seq.count))
+    let pos = s.plus(seq.pos, row_in_seq)
+    let d = f.dim
+    let row = s.index(s.y, full_rows(f), s.lane)
+    let at = if key { s.offset(s.index(s.x, d, row), f.heads*full_stride(f)) }
+        else { s.index(s.x, full_stride(f), row) }
+    let dest = if key {
+        let base = cache_base(mut s, hidden, f, seq.slot)
+        s.index(pos, 2*full_kv(f), s.plus(base, s.index(s.x, 2*d, s.lane)))
+    } else { at }
+    let weight = if key { hidden + d } else { hidden }
+    let values: Vec<u32> = []
+    for j in 0..d/32 { values.push(s.read(OUTPUT, s.offset(at, j*32))) }
+    normalize_rotate(mut s, f, hidden, eps, pos, weight, mut values)
+    if key && f.index.budget > 0 {
+        let first = s.when(s.eq(s.x, s.u(0)))
+        let keys = index_keys(mut s, hidden, f, seq.slot)
+        let base = s.index(pos, f.index.dim, s.plus(keys, s.lane))
+        for j in 0..f.index.dim/32 {
+            let raw = s.read(OUTPUT, s.offset(row, full_rows(f)-f.index.dim+j*32))
+            s.write(STATE, s.offset(base, j*32), raw)
+        }
+        s.join(first)
+    }
+    for j in 0..d/32 {
+        if key {
+            s.write(STATE, s.offset(dest, j*32), values[j])
+            s.write(STATE, s.offset(dest, d + j*32), s.read(OUTPUT, s.offset(at, full_kv(f) + j*32)))
+        } else { s.write(OUTPUT, s.offset(dest, j*32), values[j]) }
+    }
+    s.join(active)
+    finish_shader(mut s)
+}
+
+priv fn attention_shader(hidden: u64, f: FullSpec) -> Vec<u32> {
+    attention_kernel(hidden, f, PARTS, 1)
+}
+
+// Query heads in the same group share a key and value. On long prompts
+// compute multiple online softmaxes for each load of the KV cache.
+priv fn attention_kernel(hidden: u64, f: FullSpec, parts: u64, heads: u64) -> Vec<u32> {
+    let s = compute_shader()
+    let d = f.dim
+    let row = if heads == 1 { s.y } else { s.x }
+    let job = if heads == 1 { s.x } else { s.y }
+    let head = s.times(s.quot(job, s.u(parts)), s.u(heads))
+    let part = s.rem(job, s.u(parts))
+    let group = s.quot(head, s.u(f.heads/f.kv_heads))
+    let stride = s.param(1)
+    let seq = s.sequence(s.quot(row, stride))
+    let row_in_seq = s.rem(row, stride)
+    let length = s.pick(s.lt(row_in_seq, seq.count), s.offset(s.plus(seq.pos, row_in_seq), 1), s.u(0))
+    let query = s.index(row, full_rows(f), s.index(head, full_stride(f), s.lane))
+    let base = cache_base(mut s, hidden, f, seq.slot)
+    let key = s.plus(base, s.index(group, 2*d, s.lane))
+    let zero = s.f(0.0)
+    let peak: Vec<u32> = []
+    let mass: Vec<u32> = []
+    let acc: Vec<u32> = []
+    let q: Vec<u32> = []
+    let span = d/32
+    for i in 0..heads {
+        peak.push(s.local(4, s.f(-1.0e30)))
+        mass.push(s.local(4, zero))
+        for j in 0..span {
+            q.push(s.read(OUTPUT, s.offset(query, i*full_stride(f)+j*32)))
+            acc.push(s.local(4, zero))
+        }
+    }
+    let count = if f.index.budget == 0 { length } else {
+        let cap = s.offset(s.rem(length, s.u(f.index.ratio)), f.index.budget)
+        s.pick(s.lt(length, cap), length, cap)
+    }
+    let lp = s.begin_loop(part, count)
+    let token = indexed_key(mut s, f, row, length, lp.index)
+    let kv = s.index(token, 2*full_kv(f), key)
+    let k: Vec<u32> = []
+    let v: Vec<u32> = []
+    for j in 0..span {
+        k.push(s.read(STATE, s.offset(kv, j*32)))
+        v.push(s.read(STATE, s.offset(kv, d+j*32)))
+    }
+    for i in 0..heads {
+        let dot = zero
+        for j in 0..span { dot = s.add(dot, s.mul(q[i*span+j], k[j])) }
+        let score = s.mul(s.sum(dot), s.f(1.0 / d.to_f32().sqrt()))
+        let old = s.getf(peak[i])
+        let next = s.maxf(old, score)
+        let rescale = s.exp(s.sub(old, next))
+        let prob = s.exp(s.sub(score, next))
+        s.put(peak[i], next)
+        s.put(mass[i], s.add(s.mul(s.getf(mass[i]), rescale), prob))
+        for j in 0..span {
+            let current = acc[i*span+j]
+            s.put(current, s.add(s.mul(s.getf(current), rescale), s.mul(prob, v[j])))
+        }
+    }
+    s.end_loop(lp, parts)
+    for i in 0..heads {
+        let index = s.index(s.index(row, f.heads, s.offset(head, i)), parts, part)
+        let out = s.index(index, d+2, s.u(partial_offset(f)))
+        let end = s.leader()
+        s.write(OUTPUT, out, s.getf(peak[i]))
+        s.write(OUTPUT, s.offset(out, 1), s.getf(mass[i]))
+        s.join(end)
+        for j in 0..span {
+            s.write(OUTPUT, s.offset(s.plus(out, s.lane), 2+j*32), s.getf(acc[i*span+j]))
+        }
+    }
+    finish_shader(mut s)
+}
+
+priv fn merge_shader(f: FullSpec, parts: u64) -> Vec<u32> {
+    let s = compute_shader()
+    let d = f.dim
+    let index = s.index(s.y, f.heads, s.x)
+    let base = s.index(index, partial_stride(f, parts), s.u(partial_offset(f)))
+    let gate = s.index(s.y, full_rows(f), s.index(s.x, full_stride(f), s.lane))
+    let out = s.index(index, d, s.lane)
+    let peak = s.f(-1.0e30)
+    let peaks: Vec<u32> = []
+    for p in 0..parts {
+        let local = s.read(OUTPUT, s.offset(base, p*(d+2)))
+        peaks.push(local)
+        peak = s.maxf(local, peak)
+    }
+    let zero = s.f(0.0)
+    let mass = zero
+    let acc = Vec.filled<u32>(d/32, zero)
+    for p in 0..parts {
+        let scale = s.exp(s.sub(peaks[p], peak))
+        let at = s.offset(base, p*(d+2))
+        mass = s.add(mass, s.mul(scale, s.read(OUTPUT, s.offset(at, 1))))
+        let lane = s.plus(at, s.lane)
+        for j in 0..d/32 {
+            let partial = s.read(OUTPUT, s.offset(lane, 2+j*32))
+            acc[j] = s.add(acc[j], s.mul(scale, partial))
+        }
+    }
+    for j in 0..d/32 {
+        let v = s.divide(acc[j], mass)
+        if f.gated { v = s.mul(v, s.sigmoid(s.read(OUTPUT, s.offset(gate, d+j*32)))) }
+        s.write(INPUT, s.offset(out, j*32), v)
+    }
+    finish_shader(mut s)
+}

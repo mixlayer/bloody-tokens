@@ -1,0 +1,52 @@
+namespace bloody_tokens
+
+priv fn load_predictor(mut t: Weights, cfg: Decoder) -> Predictor needs { Backend } fails { ModelError } {
+    let h = cfg.hidden
+    let blocks: Vec<Block> = []
+    qwen_layer(mut blocks, mut t, cfg, "mtp.layers.0", .Full)?
+    Predictor {
+        embed_norm: vector(mut t, "mtp.pre_fc_norm_embedding.weight", h, cfg.norm_offset)?,
+        hidden_norm: vector(mut t, "mtp.pre_fc_norm_hidden.weight", h, cfg.norm_offset)?,
+        fc: matrix(mut t, h * 2, [("mtp.fc", h)], .Linear)?,
+        stack: compile_stack(cfg, move blocks)?,
+        norm: vector(mut t, "mtp.norm.weight", h, cfg.norm_offset)?,
+    }
+}
+
+// Qwen's single multi-token prediction block consumes the main model's
+// hidden state at t and the embedding of the confirmed token at t+1.
+priv fn predict_hidden(net: Network, p: Predictor, mut cache: Cursor, pos: u64,
+    hidden: [f32], next: [u64]) -> Vec<f32> needs { Backend } {
+    let h = net.config.hidden
+    let embed = norm_batch(embeddings(net, next), p.embed_norm, net.config.epsilon)
+    let prior = norm_batch(hidden, p.hidden_norm, net.config.epsilon)
+    let pair = zeros(2 * hidden.len())
+    for i in 0..next.len() {
+        for k in 0..h {
+            pair[i*2*h+k] = embed[i*h+k]
+            pair[i*2*h+h+k] = prior[i*h+k]
+        }
+    }
+    let x = project(p.fc, pair)
+    Backend.run_stack(net.config, p.stack, net.files.view_linear(), [], mut cache, pos, mut x.view_of_mut(), false)
+    x
+}
+
+// Only the first pass advances confirmed predictor context. Later passes
+// write provisional KV entries that the next confirmed pass overwrites.
+priv fn draft_tokens(net: Network, mut cache: Cursor, pos: u64, hidden: [f32], next: [u64],
+    depth: u64) -> [u64; 3] needs { Backend } {
+    let drafts: [u64; 3] = [0, 0, 0]
+    let .Some(p) = net.predictor else { return drafts }
+    let x = predict_hidden(net, p, mut cache, pos, hidden, next)
+    let h = net.config.hidden
+    for i in 0..depth {
+        let last = x.view_of()[x.len()-h..x.len()]
+        drafts[i] = choose(net, last, p.norm, Sampling { proposal: true })[0]
+        if i+1 < depth {
+            let step = predict_hidden(net, p, mut cache, pos+next.len()+i, last, [drafts[i]])
+            x = move step
+        }
+    }
+    drafts
+}

@@ -1,0 +1,54 @@
+namespace bloody_tokens
+
+// The optional proposal head is derived on the GPU from the official
+// weights. Only the predictor reads it. The target always scores every
+// vocabulary entry with the original BF16 weights.
+priv fn compact_shader(width: u64, rows: u64) -> Vec<u32> {
+    let s = compute_shader()
+    let index = s.index(s.y, width/4, s.index(s.x, 32, s.lane))
+    let values: Vec<u32> = []
+    let peak = s.f(1.0e-20)
+    for j in 0..2 {
+        let word = s.value(124, 3, [s.read(OUTPUT, s.index(index, 2, s.u(j)))])
+        let lo = s.value(124, 4, [s.value(196, 3, [word, s.u(16)])])
+        let hi = s.value(124, 4, [s.value(199, 3, [word, s.u(0xffff0000)])])
+        peak = s.maxf(peak, s.maxf(s.math(4, lo), s.math(4, hi)))
+        values.push(lo)
+        values.push(hi)
+    }
+    let scale = s.max_group(peak)
+    let inv = s.divide(s.f(1.0), scale)
+    for j in 0..4 { values[j] = s.mul(values[j], inv) }
+    let packed = s.value(12, 3, [20, 54, s.value(80, 48, values)])
+    let start = s.quot(s.param(0), s.u(2))
+    s.write(STATE, s.plus(start, index), s.value(124, 4, [packed]))
+    let end = s.leader()
+    let block = s.quot(s.plus(start, index), s.u(32))
+    s.write(STATE, s.offset(block, rows*width/4), scale)
+    s.join(end)
+    finish_shader(mut s)
+}
+
+priv fn proposal_shader(width: u64, rows: u64, n: u64) -> Vec<u32> {
+    let s = storage_shader(false, 16, true)
+    let row = s.index(s.x, 16, s.value(61, 3, [42]))
+    let base = s.index(row, width/4, s.lane)
+    let scales = s.index(row, width/128, s.u(rows*width/4))
+    let sum = Vec.filled<u32>(n, s.f(0.0))
+    for block in 0..width/128 {
+        let bits = s.value(124, 3, [s.read(STATE, s.offset(base, block*32))])
+        let w = s.value(12, 48, [20, 63, bits])
+        let scale = s.read(STATE, s.offset(scales, block))
+        for t in 0..n {
+            let idx = s.offset(s.lane, t*width/4+block*32)
+            let x = s.value(61, 48, [s.value(65, 52, [INPUT, 23, idx])])
+            let partial = s.value(148, 4, [w, x])
+            sum[t] = s.add(sum[t], s.mul(partial, scale))
+        }
+    }
+    for t in 0..n { sum[t] = s.sum(sum[t]) }
+    let end = s.leader()
+    for t in 0..n { s.write(OUTPUT, s.offset(row, t*rows), sum[t]) }
+    s.join(end)
+    finish_shader(mut s)
+}

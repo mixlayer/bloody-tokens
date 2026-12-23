@@ -1,0 +1,107 @@
+namespace bloody_tokens
+
+priv fn qwen_layer(mut blocks: Vec<Block>, mut t: Weights, cfg: Decoder, prefix: str, kind: LayerKind)
+    needs { Backend } fails { ModelError } {
+    let h = cfg.hidden
+    let f = cfg.intermediate
+    let indexer: Option<Indexer> = .None
+    let (proj, op, output, width) = match kind {
+        .Full => {
+            let p = "$prefix.self_attn"
+            let s = cfg.full
+            let parts: Vec<(str, u64)> = [("$p.q_proj", s.heads * full_stride(s)),
+                ("$p.k_proj", full_kv(s)), ("$p.v_proj", full_kv(s))]
+            if s.index.budget != 0 {
+                let d = s.index.dim
+                parts.push(("$p.indexer.index_qk_proj", (s.index.heads+1)*d))
+                indexer = .Some(Indexer {
+                    query: vector(mut t, "$p.indexer.q_layernorm.weight", d, cfg.norm_offset)?,
+                    key: vector(mut t, "$p.indexer.k_layernorm.weight", d, cfg.norm_offset)?,
+                })
+            }
+            let input = matrix(mut t, h, parts, .Mix)?
+            let op = Operation.Full {
+                q_norm: vector(mut t, "$p.q_norm.weight", s.dim, cfg.norm_offset)?,
+                k_norm: vector(mut t, "$p.k_norm.weight", s.dim, cfg.norm_offset)?,
+            }
+            (input, op, "$p.o_proj", full_width(s))
+        },
+        .Delta => {
+            let p = "$prefix.linear_attn"
+            let s = cfg.delta
+            let input = matrix(mut t, h, [("$p.in_proj_qkv", delta_channels(s)), ("$p.in_proj_z", delta_width(s)),
+                ("$p.in_proj_a", s.values), ("$p.in_proj_b", s.values)], .Mix)?
+            let decay = vector(mut t, "$p.A_log", s.values, 0.0)?
+            for value in mut decay { value = -value.exp() }
+            let op = Operation.Delta {
+                conv: vector(mut t, "$p.conv1d.weight", delta_channels(s)*s.taps, 0.0)?,
+                decay, bias: vector(mut t, "$p.dt_bias", s.values, 0.0)?,
+                norm: vector(mut t, "$p.norm.weight", s.value_dim, 0.0)?,
+            }
+            (input, op, "$p.out_proj", delta_width(s))
+        },
+    }
+    let sparse = cfg.experts.count != 0
+    let block = Block {
+        input_norm: if sparse { zeros(h) } else { vector(mut t, "$prefix.input_layernorm.weight", h, cfg.norm_offset)? },
+        indexer,
+        mixer: if sparse { .Some(load_mixer(mut t, cfg, "$prefix.attn_hyper_connection", true)?) } else { .None },
+        proj, op, out: matrix(mut t, width, [(output, h)], .Mix)?,
+    }
+    Backend.bind_block(cfg, mut block)?
+    blocks.push(move block)
+    let mlp = if sparse { sparse_mlp(mut t, cfg, prefix)? } else { Block {
+        input_norm: vector(mut t, "$prefix.post_attention_layernorm.weight", h, cfg.norm_offset)?,
+        op: .SwiGLU,
+        proj: matrix(mut t, h, [("$prefix.mlp.gate_proj", f), ("$prefix.mlp.up_proj", f)], .Mix)?,
+        out: matrix(mut t, f, [("$prefix.mlp.down_proj", h)], .Mix)?,
+    } }
+    Backend.bind_block(cfg, mut mlp)?
+    blocks.push(move mlp)
+}
+
+priv fn load_qwen(dir: str, cfg: Decoder) -> Network needs { Backend, std.sys.Fs } fails { ModelError } {
+    let t = Weights { files: Vec.new_linear<std.ReadMap>() }
+    errdefer close_weights(move t)
+    // Map the architecture's tensor names at the boundary. Vision weights
+    // are skipped before allocating any checkpoint data.
+    let roots: Vec<(str, str)> = [(cfg.tensor_prefix.clone(), ""), ("lm_head.weight", "lm_head.weight")]
+    if cfg.predictor { roots.push(("mtp.", "mtp.")) }
+    let files = shard_files(dir)?
+    for file in files { read_shard("$dir/$file", roots, mut t)? }
+    let embed = matrix(mut t, cfg.hidden, [("embed_tokens", cfg.vocab)], if cfg.tied { .Shared } else { .Embedding })?
+    let head: Option<Matrix> = if cfg.tied { Option.None } else {
+        Option.Some(matrix(mut t, cfg.hidden, [("lm_head", cfg.vocab)], .Head)?)
+    }
+    let blocks: Vec<Block> = []
+    for i in 0..cfg.layers.len() {
+        qwen_layer(mut blocks, mut t, cfg, "layers.$i", cfg.layers[i])?
+        if cfg.experts.count != 0 {
+            let mlp = blocks.view_of()[blocks.len()-1]
+            release_upload(dir, files, t.files.view_linear(), mlp.proj)
+            release_upload(dir, files, t.files.view_linear(), mlp.out)
+        }
+    }
+    let predictor: Option<Predictor> = if cfg.predictor { Option.Some(load_predictor(mut t, cfg)?) } else { Option.None }
+    let stack = Stack { blocks: move blocks }
+    let norm: Vec<f32> = []
+    if cfg.experts.count != 0 {
+        stack.mixer = .Some(load_mixer(mut t, cfg, "hyper_connection_mixer", false)?)
+        stack.lexical = .Some(load_lexical(mut t, cfg)?)
+    } else {
+        norm = vector(mut t, "norm.weight", cfg.hidden, cfg.norm_offset)?
+    }
+    Backend.compile(cfg, mut stack)?
+    let Weights { files: maps, .. } = move t
+    let files = if stack.lexical is .Some(lex) {
+        // Sparse tables outlive assembly. Avoid reading adjacent pages for
+        // the independent hash lookups in each lexical head.
+        for file in maps.view_linear() { file.advise(.DontNeed) ?? () }
+        for shard in lex.shards { maps.view_linear()[shard.file].advise(.Random) ?? () }
+        move maps
+    } else {
+        close_maps(move maps)
+        Vec.new_linear<std.ReadMap>()
+    }
+    Network { config: cfg.clone(), embed, stack, head, predictor, norm, files: move files }
+}

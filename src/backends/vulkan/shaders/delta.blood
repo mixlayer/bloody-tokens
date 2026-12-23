@@ -1,0 +1,206 @@
+namespace bloody_tokens
+
+// The convolution is stored tap-major. Each lane owns the same channels
+// across all positions in a microbatch. Keep intermediate history in registers.
+@derive(Copy)
+priv struct DeltaLayout {
+    conv: u64, decay: u64, bias: u64, norm: u64,
+    history: u64, memory: u64, size: u64,
+}
+
+priv fn delta_layout(hidden: u64, d: DeltaSpec) -> DeltaLayout {
+    let conv = hidden
+    let decay = conv + d.taps*delta_channels(d)
+    let bias = decay + d.values
+    let norm = bias + d.values
+    let history = norm + d.value_dim
+    let memory = history + 4*delta_history(d)
+    DeltaLayout { conv, decay, bias, norm, history, memory, size: memory + 4*delta_memory(d) }
+}
+
+priv fn conv_shader(hidden: u64, d: DeltaSpec, batch: u64) -> Vec<u32> {
+    let s = compute_shader()
+    let layout = delta_layout(hidden, d)
+    let channels = delta_channels(d)
+    let width = d.key_dim
+    let seq = s.sequence(s.y)
+    let active = s.when(s.lt(s.u(0), seq.count))
+    let first = s.eq(seq.pos, s.u(0))
+    let bank = seq.bank
+    let offset = s.times(seq.slot, s.u(layout.size-layout.history))
+    let start_row = s.times(s.y, s.param(1))
+    let cur = s.index(bank, delta_history(d), s.offset(offset, layout.history))
+    let base = s.index(s.x, width, s.lane)
+    let is_query = s.lt(s.x, s.u(d.keys))
+    let normalize = s.lt(s.x, s.u(2*d.keys))
+    let factor = s.pickf(is_query, s.f(1.0 / width.to_f32().sqrt()), s.f(1.0))
+    let weights: Vec<u32> = []
+    let history: Vec<u32> = []
+    let zero = s.f(0.0)
+    for j in 0..width/32 {
+        for k in 0..d.taps {
+            let at = s.offset(base, j*32 + k*channels)
+            weights.push(s.read(STATE, s.offset(at, layout.conv)))
+            if k+1 < d.taps { history.push(s.pickf(first, zero, s.read(STATE, s.plus(cur, at)))) }
+        }
+    }
+    // Padded projections must never advance the history beyond the prompt.
+    let registers: Vec<u32> = []
+    let loop_info: Option<ShaderLoop> = .None
+    if batch > 4 {
+        for x in history { registers.push(s.local(4, x)) }
+        loop_info = .Some(s.begin_loop(s.u(0), seq.count))
+        for i in 0..history.len() { history[i] = s.getf(registers[i]) }
+    }
+    for t in 0..(if batch > 4 { 1 } else { batch }) {
+        let index = s.plus(start_row, if loop_info is .Some(lp) { lp.index } else { s.u(t) })
+        let start = s.index(index, delta_rows(d), base)
+        let values: Vec<u32> = []
+        let sum = zero
+        for j in 0..width/32 {
+            let raw = s.read(OUTPUT, s.offset(start, j*32))
+            let sum_conv = zero
+            for k in 0..d.taps {
+                let idx = j*(d.taps-1)+k
+                let sample = if k+1 == d.taps { raw } else { history[idx] }
+                sum_conv = s.add(sum_conv, s.mul(weights[j*d.taps+k], sample))
+                if k != 0 {
+                    history[idx-1] = sample
+                    if batch <= 4 {
+                        let save = s.rem(s.offset(bank, batch-1-t), s.u(4))
+                        let dest = s.index(save, delta_history(d), s.offset(offset, layout.history))
+                        s.write(STATE, s.offset(s.plus(dest, base), j*32 + (k-1)*channels), sample)
+                    }
+                }
+            }
+            let value = s.silu(sum_conv)
+            sum = s.add(sum, s.mul(value, value))
+            values.push(value)
+        }
+        let scale = s.mul(s.math(32, s.add(s.sum(sum), s.f(1.0e-6))), factor)
+        for j in 0..width/32 {
+            let v = s.pickf(normalize, s.mul(values[j], scale), values[j])
+            s.write(OUTPUT, s.offset(start, j*32), v)
+        }
+    }
+    if loop_info is .Some(lp) {
+        for i in 0..history.len() { s.put(registers[i], history[i]) }
+        s.end_loop(lp, 1)
+        for j in 0..width/32 {
+            for k in 0..d.taps-1 {
+                let sample = s.getf(registers[j*(d.taps-1)+k])
+                s.write(STATE, s.offset(s.plus(cur, base), j*32 + k*channels), sample)
+            }
+        }
+    }
+    s.join(active)
+    finish_shader(mut s)
+}
+
+// A subgroup reuses the query, key, and decay across value channels.
+// Adjacent lanes own adjacent keys. Verification saves each prefix in a separate bank. Rejecting a
+// suffix only advances a cursor, with no copying of recurrent state.
+priv fn recurrence_shader(hidden: u64, d: DeltaSpec, batch: u64) -> Vec<u32> {
+    recurrence_kernel(hidden, d, batch, if batch > 4 { 4 } else { 1 })
+}
+
+priv fn recurrence_kernel(hidden: u64, d: DeltaSpec, batch: u64, channels: u64) -> Vec<u32> {
+    let s = compute_shader()
+    let channel = s.times(s.x, s.u(channels))
+    let span = d.key_dim/32
+    let layout = delta_layout(hidden, d)
+    let seq = s.sequence(s.y)
+    let active = s.when(s.lt(s.u(0), seq.count))
+    let first = s.eq(seq.pos, s.u(0))
+    let bank = seq.bank
+    let offset = s.times(seq.slot, s.u(layout.size-layout.history))
+    let start_row = s.times(s.y, s.param(1))
+    let row = s.plus(offset, s.offset(s.index(channel, d.key_dim, s.lane), layout.memory))
+    let cur = s.index(bank, delta_memory(d), row)
+    let h = s.quot(channel, s.u(d.value_dim))
+    let key_head = s.quot(h, s.u(d.values/d.keys))
+    let qbase = s.index(key_head, d.key_dim, s.lane)
+    let decay = s.read(STATE, s.offset(h, layout.decay))
+    let bias = s.read(STATE, s.offset(h, layout.bias))
+    let zero = s.f(0.0)
+    let state: Vec<u32> = []
+    for j in 0..span*channels {
+        state.push(s.pickf(first, zero, s.read(STATE, s.offset(cur, j*32))))
+    }
+    let registers: Vec<u32> = []
+    let loop_info: Option<ShaderLoop> = .None
+    if batch > 4 {
+        for x in state { registers.push(s.local(4, x)) }
+        loop_info = .Some(s.begin_loop(s.u(0), seq.count))
+        for i in 0..state.len() { state[i] = s.getf(registers[i]) }
+    }
+    for t in 0..(if batch > 4 { 1 } else { batch }) {
+        let index = s.plus(start_row, if loop_info is .Some(lp) { lp.index } else { s.u(t) })
+        let base = s.times(index, s.u(delta_rows(d)))
+        let a = s.offset(s.plus(h, base), delta_channels(d) + delta_width(d))
+        let g = s.add(s.read(OUTPUT, a), bias)
+        let softplus = s.pickf(s.value(186, 2, [g, s.f(20.0)]), g, s.math(28, s.add(s.f(1.0), s.exp(g))))
+        let fade = s.exp(s.mul(decay, softplus))
+        let beta = s.sigmoid(s.read(OUTPUT, s.offset(a, d.values)))
+        let k: Vec<u32> = []
+        let q: Vec<u32> = []
+        for j in 0..span {
+            k.push(s.read(OUTPUT, s.offset(s.plus(qbase, base), delta_key(d) + j*32)))
+            q.push(s.read(OUTPUT, s.offset(s.plus(qbase, base), j*32)))
+        }
+        let readout: Vec<u32> = []
+        for i in 0..channels {
+            let v = s.read(OUTPUT, s.offset(s.plus(channel, base), 2*delta_key(d)+i))
+            let dot = zero
+            for j in 0..span { dot = s.add(dot, s.mul(state[i*span+j], k[j])) }
+            let diff = s.mul(s.sub(v, s.mul(s.sum(dot), fade)), beta)
+            let total = zero
+            for j in 0..span {
+                let at = i*span+j
+                let value = s.add(s.mul(state[at], fade), s.mul(k[j], diff))
+                state[at] = value
+                if batch <= 4 {
+                    let save = s.rem(s.offset(bank, batch-1-t), s.u(4))
+                    let dest = s.index(save, delta_memory(d), row)
+                    s.write(STATE, s.offset(dest, at*32), value)
+                }
+                total = s.add(total, s.mul(q[j], value))
+            }
+            readout.push(s.sum(total))
+        }
+        let end = s.leader()
+        let out = s.index(index, delta_width(d), channel)
+        for i in 0..channels { s.write(INPUT, s.offset(out, i), readout[i]) }
+        s.join(end)
+    }
+    if loop_info is .Some(lp) {
+        for i in 0..state.len() { s.put(registers[i], state[i]) }
+        s.end_loop(lp, 1)
+        for j in 0..registers.len() { s.write(STATE, s.offset(cur, j*32), s.getf(registers[j])) }
+    }
+    s.join(active)
+    finish_shader(mut s)
+}
+
+priv fn delta_gate_shader(hidden: u64, d: DeltaSpec, eps: f32) -> Vec<u32> {
+    let s = compute_shader()
+    let layout = delta_layout(hidden, d)
+    let channel = s.index(s.x, d.value_dim, s.lane)
+    let base = s.index(s.y, delta_width(d), channel)
+    let z = s.offset(s.index(s.y, delta_rows(d), channel), delta_channels(d))
+    let values: Vec<u32> = []
+    let sum = s.f(0.0)
+    for j in 0..d.value_dim/32 {
+        let v = s.read(INPUT, s.offset(base, j*32))
+        values.push(v)
+        sum = s.add(sum, s.mul(v, v))
+    }
+    let scale = s.rms(sum, d.value_dim, eps)
+    for j in 0..d.value_dim/32 {
+        let w = s.read(STATE, s.offset(s.lane, layout.norm + j*32))
+        let value = s.read(OUTPUT, s.offset(z, j*32))
+        let gate = if d.sigmoid_gate { s.sigmoid(value) } else { s.silu(value) }
+        s.write(INPUT, s.offset(base, j*32), s.mul(s.mul(values[j], scale), s.mul(w, gate)))
+    }
+    finish_shader(mut s)
+}

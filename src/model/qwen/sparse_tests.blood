@@ -1,0 +1,98 @@
+namespace bloody_tokens
+
+test "Vulkan shader generation for sparse experts and stream mixers" {
+    provide { std.sys.Host } {
+        let c = decoder_config(TEST_CONFIG, "test")?
+        c.hidden = 2048
+        c.intermediate = 512
+        c.experts = ExpertSpec { count: 256, active: 8, streams: 4, rank: 256 }
+        c.lexical = LexicalSpec { layer: 2, taps: 4, heads: 8, shards: 128 }
+        let f = FullSpec { heads: 16, kv_heads: 2, dim: 256, rotary: 64, theta: 1.0e7, gated: true,
+            index: IndexSpec { budget: 2048, heads: 4, dim: 128, ratio: 4 } }
+        verify_shader("index_key", rotary_shader(2048, f, 1.0e-6, true))?
+        verify_shader("index_compress", index_compress_shader(2048, f, 1.0e-6))?
+        verify_shader("index_score", index_score_shader(2048, f, 1.0e-6))?
+        verify_shader("index_select", index_select_shader(f))?
+        verify_shader("indexed_attention", attention_shader(2048, f))?
+        verify_shader("route", route_shader(c))?
+        verify_shader("expert_sum", expert_sum_shader(c, false))?
+        verify_shader("bucket", bucket_shader(c))?
+        verify_shader("tile_map", tile_map_shader(c))?
+        verify_shader("pack_up", expert_pack_shader(c, false))?
+        verify_shader("pack_down", expert_pack_shader(c, true))?
+        verify_shader("grouped_in", expert_gemm_shader(c, false))?
+        verify_shader("grouped_out", expert_gemm_shader(c, true))?
+        verify_shader("grouped_sum", expert_sum_shader(c, true))?
+        verify_shader("gate_up", projection_kernel(2048, 1, false, route_base(c), 9, false))?
+        verify_shader("expert_down", projection_kernel(512, 1, false, route_base(c), 9, true))?
+        verify_shader("stream", stream_shader(c, .Inject))?
+        verify_shader("mix_gate", mixer_gate_shader(c, true))?
+        verify_shader("mix", mix_streams_shader(c))?
+        verify_shader("lexical_input", lexical_input_shader(c))?
+        verify_shader("lexical_gate", lexical_gate_shader(c))?
+        verify_shader("lexical_conv", lexical_conv_shader(c))?
+    }
+}
+
+priv const SPARSE_TEST_CONFIG: str = r#"{
+    "model_type":"qwen4_moe","text_config":{
+        "model_type":"qwen4_moe_text","hidden_act":"silu","hidden_size":2048,"vocab_size":248320,
+        "num_hidden_layers":2,"layer_types":["linear_attention","full_attention"],
+        "num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,
+        "linear_num_key_heads":16,"linear_num_value_heads":32,"linear_key_head_dim":128,
+        "linear_value_head_dim":128,"linear_conv_kernel_dim":4,"output_gate_type":"sigmoid",
+        "rope_parameters":{"rope_theta":10000000,"partial_rotary_factor":0.25},
+        "num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,
+        "shared_expert_intermediate_size":512,"hc_count":4,"hc_lowrank":256,
+        "ple_embed_dim":2048,"ple_layer_ids":[2],"ple_conv_kernel_size":4,
+        "ngram_size":3,"heads_per_ngram":8,"split_ngram_parts":128,
+        "indexer_budget":2048,"indexer_n_heads":4,"indexer_kv_heads":1,
+        "indexer_head_dim":128,"indexer_compress_ratio":4,"mtp_num_hidden_layers":1,
+        "eos_token_id":248044,"rms_norm_eps":0.000001,"max_position_embeddings":262144
+    }}"#
+
+test "Qwen4 composes sparse layers, stream gates and indexed attention from config" {
+    let cfg = decoder_config(SPARSE_TEST_CONFIG, "local")?
+    assert cfg.arch == .Qwen4Moe && !cfg.tied && !cfg.predictor
+    assert cfg.layers[0] == .Delta && cfg.delta.sigmoid_gate && cfg.layers[1] == .Full
+    assert cfg.full.index.budget == 2048 && full_rows(cfg.full) == 9856
+    assert cfg.experts.active == 8 && mixer_width(cfg) == 8192 && cfg.lexical.layer == 2
+    assert (try decoder_config(SPARSE_TEST_CONFIG.replace("per_tok\":8", "per_tok\":257"), "bad")).is_err()
+    assert (try decoder_config(SPARSE_TEST_CONFIG.replace("budget\":2048", "budget\":2049"), "bad")).is_err()
+    assert (try decoder_config(SPARSE_TEST_CONFIG.replace("ids\":[2]", "ids\":[3]"), "bad")).is_err()
+}
+
+test "Qwen4 separates controls from message text and trims assistant history only" {
+    let turns: Vec<Turn> = [Turn { role: "system", content: "Be brief." },
+        Turn { role: "user", content: " <think> " }, Turn { role: "assistant", content: "  ready\n" },
+        Turn { role: "user", content: "go" }]
+    let parts = qwen4_parts(turns)
+    assert parts[5].text == " <think> " && !parts[5].special
+    assert parts[9].text == "ready" && !parts[9].special
+    let text = render_prompt(.Qwen4Moe, turns)
+    assert text.starts_with("<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>system\nBe brief.")
+    assert text.ends_with("<|im_start|>assistant\n<think></think>")
+}
+
+test "routing normalizes only the chosen experts and gates the shared expert independently" {
+    let r = route([-1.0, 500.0, 500.0, 499.0, 0.0], ExpertSpec { count: 4, active: 2 })
+    assert r.len() == 3 && r[0].expert == 1 && r[1].expert == 2 && r[2].expert == 4
+    assert r[0].weight == 0.5 && r[1].weight == 0.5 && r[2].weight == 0.5
+}
+
+test "indexer selects complete groups and always retains the causal tail" {
+    let f = FullSpec { heads: 1, kv_heads: 1, dim: 8, rotary: 2, theta: 10000.0, gated: true,
+        index: IndexSpec { budget: 2, heads: 1, dim: 8, ratio: 2 } }
+    let w = Indexer { query: Vec.filled<f32>(8, 1.0), key: Vec.filled<f32>(8, 1.0) }
+    let cache = Cache { kv: 1 }
+    for i in 0..6 {
+        let x = zeros(16)
+        x[2] = if i == 4 { -1.0 } else { 1.0 }
+        x[10] = if i < 2 { 1.0 } else if i < 4 { -1.0 } else { 0.0 }
+        cache.state.push(0.0)
+        let selected = indexed_positions(f, 0.000001, mut cache, mut x.view_of_mut(), w, [1.0, 0.0])
+        if i < 3 { assert selected.is_empty() }
+        else if i == 4 { assert selected.len() == 3 && selected[0] == 2 && selected[1] == 3 && selected[2] == 4 }
+        else { assert selected.len() == 2 && selected[0] == 0 && selected[1] == 1 }
+    }
+}

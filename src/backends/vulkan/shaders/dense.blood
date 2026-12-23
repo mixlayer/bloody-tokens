@@ -1,0 +1,56 @@
+namespace bloody_tokens
+
+// Binding 0 begins with the branch normalization weights. The rest of the
+// allocation belongs to that block's attention operation and request slot.
+priv fn norm_shader(width: u64, eps: f32, residual: bool) -> Vec<u32> {
+    let warps: u64 = 8
+    let s = group_shader(false, warps)
+    let warp = s.value(61, 3, [42])
+    let channel = s.index(warp, 32, s.lane)
+    let base = s.index(s.x, width, channel)
+    let values: Vec<u32> = []
+    let sum = s.f(0.0)
+    for j in 0..width/(warps*32) {
+        let at = s.offset(base, j*warps*32)
+        let v = s.read(OUTPUT, at)
+        if residual { v = s.add(v, s.read(PARAM, s.offset(at, RESIDUAL))) }
+        s.write(PARAM, s.offset(at, RESIDUAL), v)
+        sum = s.add(sum, s.mul(v, v))
+        values.push(v)
+    }
+    let partial = s.sum(sum)
+    let leader = s.leader()
+    s.emit(62, [s.value(65, 46, [47, warp]), partial])
+    s.join(leader)
+    let scope = s.u(2)
+    s.emit(224, [scope, scope, s.u(0x108)])
+    let lane = s.rem(s.lane, s.u(warps))
+    let value = s.value(61, 4, [s.value(65, 46, [47, lane])])
+    let squares = s.pickf(s.lt(s.lane, s.u(warps)), value, s.f(0.0))
+    let scale = s.rms(squares, width, eps)
+    for j in 0..width/(warps*32) {
+        let w = s.read(STATE, s.offset(channel, j*warps*32))
+        s.write(INPUT, s.offset(base, j*warps*32), s.mul(s.mul(values[j], scale), w))
+    }
+    finish_shader(mut s)
+}
+
+priv fn swiglu_shader(width: u64) -> Vec<u32> {
+    let s = compute_shader()
+    let i = s.index(s.x, 32, s.lane)
+    let at = s.index(s.y, width*2, i)
+    let gate = s.silu(s.read(OUTPUT, at))
+    let up = s.read(OUTPUT, s.offset(at, width))
+    s.write(INPUT, s.index(s.y, width, i), s.mul(gate, up))
+    finish_shader(mut s)
+}
+
+priv fn residual_shader() -> Vec<u32> {
+    let s = compute_shader()
+    let groups = s.value(61, 5, [18])
+    let group = s.plus(s.x, s.times(s.y, s.value(81, 3, [groups, 0])))
+    let at = s.index(group, 32, s.lane)
+    let residual = s.read(PARAM, s.offset(at, RESIDUAL))
+    s.write(OUTPUT, at, s.add(s.read(OUTPUT, at), residual))
+    finish_shader(mut s)
+}

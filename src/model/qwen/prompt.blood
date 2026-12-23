@@ -1,0 +1,56 @@
+namespace bloody_tokens
+
+// Text-only branch of the two official templates with thinking disabled.
+priv fn qwen_prompt(arch: Architecture, turns: [Turn]) -> str {
+    let text = ""
+    let last_user: u64 = 0
+    for i in 0..turns.len() { if turns[i].role == "user" { last_user = i } }
+    for i in 0..turns.len() {
+        let role = turns[i].role
+        let content = if arch == .Qwen35 { turns[i].content.trim() } else { turns[i].content.clone() }
+        if role == "assistant" && content.contains("</think>") {
+            let .Ok(parts) = (try std.text.split_once(content, "</think>")) else { continue }
+            content = parts.after.trim_start()
+        }
+        text.push("<|im_start|>$role\n")
+        if role == "assistant" && i > last_user && (arch == .Qwen35 || i+1 == turns.len()) {
+            text.push("<think>\n\n</think>\n\n")
+        }
+        text.push(content)
+        text.push("<|im_end|>\n")
+    }
+    text.push("<|im_start|>assistant\n<think>\n\n</think>\n\n")
+    text
+}
+
+// Qwen4 encodes protocol delimiters and message data independently. A
+// literal <think> or <|im_end|> in a user's message is ordinary byte BPE.
+priv struct PromptPart { text: str, special: bool = true }
+
+priv fn qwen4_parts(turns: [Turn]) -> Vec<PromptPart> {
+    let parts: Vec<PromptPart> = [PromptPart { text: "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n" }]
+    for turn in turns {
+        let assistant = turn.role == "assistant"
+        parts.push(PromptPart { text: "<|im_start|>${turn.role}\n" })
+        if assistant { parts.push(PromptPart { text: "<think></think>" }) }
+        parts.push(PromptPart { special: false, text: if assistant { turn.content.trim() } else { turn.content.clone() } })
+        parts.push(PromptPart { text: "<|im_end|>\n" })
+    }
+    parts.push(PromptPart { text: "<|im_start|>assistant\n<think></think>" })
+    parts
+}
+
+priv fn qwen4_prompt(turns: [Turn]) -> str {
+    let text = ""
+    for part in qwen4_parts(turns) { text.push(part.text) }
+    text
+}
+
+priv fn prompt_tokens(t: Tokenizer, arch: Architecture, turns: [Turn]) -> Vec<u64> {
+    if arch != .Qwen4Moe { return encode(t, render_prompt(arch, turns)) }
+    let ids: Vec<u64> = []
+    for part in qwen4_parts(turns) {
+        for id in encode_segment(t, part.text, part.special) { ids.push(id) }
+    }
+    ids
+}

@@ -1,0 +1,36 @@
+namespace bloody_tokens
+
+priv fn zeros(n: u64) -> Vec<f32> { Vec.filled<f32>(n, 0.0) }
+
+@inline(always)
+priv fn bf16(data: [u8], i: u64) -> f32 {
+    std.f32.from_bits(std.bytes.load_u16_le(data, 2 * i).to_u32() << 16)
+}
+
+@inline(always)
+priv fn sigmoid(x: f32) -> f32 { 1.0 / (1.0 + (-x).exp()) }
+
+@inline(always)
+priv fn silu(x: f32) -> f32 { x * sigmoid(x) }
+
+@inline @overflow(wrap)
+priv fn dot(a: [f32], b: [f32]) -> f32 {
+    let acc = std.simd.f32x4.splat(0.0)
+    let i: u64 = 0
+    while i < a.len() {
+        acc = std.simd.f32x4.fma(std.simd.f32x4.load_slice(a, i), std.simd.f32x4.load_slice(b, i), acc)
+        i += 4
+    }
+    acc.reduce_add()
+}
+
+priv fn norm_batch(x: [f32], w: [f32], eps: f32) -> Vec<f32> {
+    let y = zeros(x.len())
+    for i in 0..x.len()/w.len() {
+        let p = i * w.len()
+        let row = x[p..p+w.len()]
+        let scale: f32 = 1.0 / (dot(row, row) / w.len().to_f32() + eps).sqrt()
+        for j in 0..w.len() { y[p+j] = row[j] * scale * w[j] }
+    }
+    y
+}

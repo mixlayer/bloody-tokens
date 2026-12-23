@@ -1,0 +1,39 @@
+namespace bloody_tokens
+
+// Concatenating projections that share an input avoids extra GPU submissions
+// and CPU thread barriers. All source rows retain their original BF16 bits.
+priv fn matrix(mut t: Weights, cols: u64, parts: [(str, u64)], role: MatrixRole) -> Matrix
+    needs { Backend } fails { ModelError } {
+    let rows: u64 = 0
+    for (_, n) in parts { rows += n }
+    let padding = if role == .Control { (16-rows%16)%16 } else { 0 }
+    let data = std.bytes.Bytes.new()
+    for (name, n) in parts {
+        let v = take_tensor(mut t, "$name.weight")?
+        if v.groups != 1 || v.rows != n || v.cols != cols || v.bytes != 2 { fail bad_model("Wrong BF16 shape for $name") }
+        if data.is_empty() { data = std.bytes.Bytes.with_capacity((rows+padding) * cols * 2) }
+        data.push_bytes(tensor_data(t.files.view_linear(), v))
+    }
+    if padding != 0 { data.push_bytes(Vec.filled<u8>(padding*cols*2, 0)) }
+    let m = Matrix { rows: rows+padding, cols, data, role }
+    Backend.prepare(mut m)?
+    m
+}
+
+priv fn vector(mut t: Weights, name: str, n: u64, offset: f32) -> Vec<f32> fails { ModelError } {
+    let v = take_tensor(mut t, name)?
+    if v.groups * v.rows * v.cols != n || v.bytes == 8 { fail bad_model("Wrong vector shape for $name") }
+    let y = zeros(n)
+    let data = tensor_data(t.files.view_linear(), v)
+    for i in 0..n {
+        let x = if v.bytes == 2 { bf16(data, i) } else { std.f32.from_bits(std.bytes.load_u32_le(data, i * 4)) }
+        y[i] = x + offset
+    }
+    y
+}
+
+priv fn network(dir: str, cfg: Decoder) -> Network needs { Backend, std.sys.Fs } fails { ModelError } {
+    match cfg.arch {
+        .Qwen3 | .Qwen35 | .Qwen4Moe => load_qwen(dir, cfg)?,
+    }
+}

@@ -1,0 +1,35 @@
+Package {
+    name: "bloody-tokens"
+    src: "src"
+    entry: "bloody_tokens.main"
+    toolchain: "0.0.19"
+    ffi: Ffi {
+        symbols: [
+            "malloc", "free", "memcpy",
+            "memmove", "vkCreateInstance", "vkEnumeratePhysicalDevices",
+            "vkGetPhysicalDeviceProperties2", "vkGetPhysicalDeviceFeatures2", "vkGetInstanceProcAddr", "@indirect", "vkGetPhysicalDeviceQueueFamilyProperties", "vkGetPhysicalDeviceMemoryProperties",
+            "vkCreateDevice", "vkGetDeviceQueue", "vkCreateBuffer",
+            "vkGetBufferMemoryRequirements", "vkAllocateMemory", "vkBindBufferMemory",
+            "vkMapMemory", "vkUnmapMemory", "vkCreateDescriptorSetLayout",
+            "vkCreateDescriptorPool", "vkCreatePipelineLayout", "vkCreateShaderModule",
+            "vkCreateComputePipelines", "vkCreateCommandPool", "vkAllocateDescriptorSets",
+            "vkUpdateDescriptorSets", "vkAllocateCommandBuffers", "vkBeginCommandBuffer",
+            "vkCmdBindPipeline", "vkCmdBindDescriptorSets", "vkCmdDispatch",
+            "vkCmdCopyBuffer", "vkFreeCommandBuffers", "vkWaitForFences", "vkCmdPipelineBarrier",
+            "vkEndCommandBuffer", "vkQueueSubmit", "vkCreateFence", "vkDestroyFence", "vkGetFenceStatus", "vkResetFences",
+            "vkDestroyBuffer", "vkFreeMemory", "vkDestroyCommandPool",
+            "vkDestroyShaderModule", "vkDestroyPipeline", "vkDestroyPipelineLayout",
+            "vkDestroyDescriptorPool", "vkDestroyDescriptorSetLayout", "vkDestroyDevice",
+            "vkDestroyInstance"
+        ]
+        linux: Link { libs: ["vulkan"] }
+    }
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

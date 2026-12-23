@@ -1,0 +1,150 @@
+namespace bloody_tokens
+
+// SPV_KHR_cooperative_matrix. The device query guarantees 16x16x16
+// subgroup operations with BF16 multiplicands and FP32 accumulation.
+priv fn matrix_types(mut s: Spirv) {
+    s.emit(22, [28, 16, 0]) // BFloat16KHR
+    s.emit(43, [3, 29, 16])
+    s.emit(43, [3, 30, 2])
+    s.emit(4456, [31, 28, SCOPE_SUBGROUP, 29, 29, 23]) // A
+    s.emit(4456, [32, 28, SCOPE_SUBGROUP, 29, 29, 24]) // B
+    s.emit(4456, [33, 4, SCOPE_SUBGROUP, 29, 29, 30]) // accumulator
+    s.emit(32, [34, 7, 33])
+    s.emit(43, [4, 35, 0])
+    s.emit(44, [33, 36, 35])
+}
+
+// Round to nearest, ties to even. The packed activation follows the
+// original float array so every invocation can read its own pair safely.
+priv fn round_bf16(mut s: Spirv, x: u32) -> u32 {
+    let bits = s.value(124, 3, [x])
+    let high = s.value(194, 3, [bits, s.u(16)])
+    let odd = s.value(199, 3, [high, s.u(1)])
+    s.plus(bits, s.offset(odd, 32767))
+}
+
+priv fn pack_shader(split: bool) -> Vec<u32> {
+    let s = compute_shader()
+    let groups = s.value(61, 5, [18])
+    let width = s.times(s.value(81, 3, [groups, 0]), s.u(32))
+    let elements = s.times(width, s.value(81, 3, [groups, 1]))
+    let col = s.index(s.x, 32, s.lane)
+    let src = s.times(s.plus(s.times(s.y, width), col), s.u(2))
+    let block_row = s.times(s.quot(s.y, s.u(16)), s.times(width, s.u(16)))
+    let tile = s.index(s.quot(col, s.u(8)), 128, block_row)
+    let dest = s.plus(tile, s.index(s.rem(s.y, s.u(16)), 8, s.rem(col, s.u(8))))
+    let x = s.read(INPUT, src)
+    let y = s.read(INPUT, s.offset(src, 1))
+    let a = round_bf16(mut s, x)
+    let b = round_bf16(mut s, y)
+    let at = s.plus(dest, s.times(elements, s.u(if split { 4 } else { 2 })))
+    s.write(INPUT, at, packed_pair(mut s, a, b))
+    if split {
+        // Use the spare eight rows of a 16-row tile for the rounding
+        // residual so batched decoding keeps more of the FP32 input.
+        let rx = s.sub(x, s.value(124, 4, [s.value(199, 3, [a, s.u(0xffff0000)])]))
+        let ry = s.sub(y, s.value(124, 4, [s.value(199, 3, [b, s.u(0xffff0000)])]))
+        let lo = round_bf16(mut s, rx)
+        let hi = round_bf16(mut s, ry)
+        s.write(INPUT, s.offset(at, 64), packed_pair(mut s, lo, hi))
+    }
+    finish_shader(mut s)
+}
+
+priv fn packed_pair(mut s: Spirv, a: u32, b: u32) -> u32 {
+    let lo = s.value(194, 3, [a, s.u(16)])
+    let hi = s.value(199, 3, [b, s.u(0xffff0000)])
+    s.value(124, 4, [s.value(197, 3, [lo, hi])])
+}
+
+priv fn fold_shader() -> Vec<u32> {
+    let s = compute_shader()
+    let groups = s.value(81, 3, [s.value(61, 5, [18]), 0])
+    let index = s.index(s.x, 32, s.lane)
+    let residual = s.index(groups, 32, index)
+    s.write(OUTPUT, index, s.add(s.read(OUTPUT, index), s.read(OUTPUT, residual)))
+    finish_shader(mut s)
+}
+
+priv fn tile_width(rows: u64, n: u64) -> u64 {
+    if n <= 32 && rows <= 4096 { 16 }
+    else if rows%64 == 0 { 64 } else if rows%32 == 0 { 32 } else { 16 }
+}
+
+// The down projection has a long reduction and relatively few output
+// rows. This is where a compensated 16-row multiply beats eight matvecs.
+priv fn split_projection(m: Matrix, n: u64) -> bool {
+    n == 8 && m.role == .Mix && m.rows <= 4096 && m.cols >= 4096
+}
+
+// X[M,K] times W[N,K] transposed. Each contiguous 16x16 BF16 tile
+// occupies 128 storage words. Neighboring workgroups vary the token
+// dimension first, reusing the same cache lines of W across the prompt.
+priv fn gemm_shader(width: u64, m: u64, n: u64) -> Vec<u32> {
+    let s = shader_base(true)
+    let groups = s.value(61, 5, [18])
+    let rows = s.times(s.value(81, 3, [groups, 1]), s.u(n))
+    let input = s.times(s.value(81, 3, [groups, 0]), s.u(m*width))
+    let a0 = s.index(s.x, m*width/2, input)
+    let b0 = s.times(s.y, s.u(n*width/2))
+    let accum = matrix_tiles(mut s, width, m, n, a0, b0, false)
+    let col = s.times(s.y, s.u(n))
+    for i in 0..m/16 {
+        let row = s.index(s.x, m, s.u(i*16))
+        let start = s.plus(s.times(row, rows), col)
+        for j in 0..n/16 {
+            let dst = s.value(65, 8, [OUTPUT, 23, s.offset(start, j*16)])
+            let value = s.value(61, 33, [accum[i*(n/16)+j]])
+            s.emit(4458, [dst, value, 23, rows])
+        }
+    }
+    finish_shader(mut s)
+}
+
+// Load-time reorder only. Copy the raw BF16 pairs without conversions.
+// Both the subgroup matvec and matrix-multiply kernels use this one layout.
+priv fn tile_weights_shader() -> Vec<u32> {
+    let s = compute_shader()
+    let groups = s.value(61, 5, [18])
+    let width = s.times(s.value(81, 3, [groups, 0]), s.u(32))
+    let col = s.index(s.x, 32, s.lane)
+    let src = s.plus(s.times(s.y, width), col)
+    let base = s.plus(s.param(0), s.times(s.quot(s.y, s.u(16)), s.times(width, s.u(16))))
+    let tile = s.index(s.quot(col, s.u(8)), 128, base)
+    let dest = s.plus(tile, s.index(s.rem(s.y, s.u(16)), 8, s.rem(col, s.u(8))))
+    s.write(STATE, dest, s.read(OUTPUT, src))
+    finish_shader(mut s)
+}
+
+
+// Expert banks stay row-major to avoid a second full checkpoint copy.
+// Their 16x16 B tiles have the original leading dimension.
+priv fn matrix_tiles(mut s: Spirv, width: u64, m: u64, n: u64, a0: u32, b0: u32, raw: bool) -> Vec<u32> {
+    let stride = s.u(8)
+    let leading = if raw { s.u(width/2) } else { stride }
+    let accum: Vec<u32> = []
+    for _ in 0..m*n/256 {
+        accum.push(s.local(33, 36))
+    }
+    let lp = s.begin_loop(s.u(0), s.u(width*8))
+    let a: Vec<u32> = []
+    let b: Vec<u32> = []
+    for i in 0..m/16 {
+        let at = s.offset(s.plus(a0, lp.index), i*8*width)
+        a.push(s.value(4457, 31, [s.value(65, 8, [INPUT, 23, at]), 23, stride]))
+    }
+    let k = if raw { s.quot(lp.index, s.u(16)) } else { lp.index }
+    for j in 0..n/16 {
+        let at = s.offset(s.plus(b0, k), j*8*width)
+        b.push(s.value(4457, 32, [s.value(65, 8, [STATE, 23, at]), 24, leading]))
+    }
+    for i in 0..a.len() {
+        for j in 0..b.len() {
+            let dst = accum[i*b.len()+j]
+            let sum = s.value(61, 33, [dst])
+            s.put(dst, s.value(4459, 33, [a[i], b[j], sum]))
+        }
+    }
+    s.end_loop(lp, 128)
+    accum
+}

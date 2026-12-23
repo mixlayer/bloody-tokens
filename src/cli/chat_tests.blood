@@ -1,0 +1,70 @@
+namespace bloody_tokens
+
+test "chat rates exclude prompt processing and count accepted output tokens" {
+    assert turn_stats(101, 0, 500_000_000, 2_500_000_000) == "101 tok / 50.0 tok/s"
+    assert turn_stats(5, 0, 100_000_000, 400_000_000) == "5 tok / 13.3 tok/s"
+    assert turn_stats(1, 0, 100_000_000, 125_000_000) == "1 tok / 8.0 tok/s"
+    assert turn_stats(0, 0, 0, 500_000_000) == "0 tok / 0.0 tok/s"
+    assert turn_stats(2, 0, 100, 100) == "2 tok / n/a tok/s"
+}
+
+test "chat footer uses a dim branch in terminals and plain stats when redirected" {
+    let stats = "23 tok / 55.0 tok/s"
+    assert turn_footer(stats, true, true) == "\u{1b}[2m  └ 23 tok / 55.0 tok/s\u{1b}[0m"
+    assert turn_footer(stats, true, false) == "  └ 23 tok / 55.0 tok/s"
+    assert turn_footer(stats, false, true) == stats
+    assert turn_footer(stats, false, false) == stats
+}
+
+test "chat commands stay out of history, clear resets it and quit stops reading" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("\n/help\nhello\n/clear\nnext\n/quit\nignored\n")
+        let input = std.io.StdinLineReader.new(std.io.Options {})
+        let turns: Vec<Turn> = [Turn { role: "user", content: "earlier" }]
+        assert read_message(mut input, mut turns, true)? == .Some("hello")
+        assert turns.len() == 1
+        assert read_message(mut input, mut turns, true)? == .Some("next")
+        assert turns.is_empty()
+        assert read_message(mut input, mut turns, true)?.is_none()
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()?.contains(CHAT_HELP)
+    }
+}
+
+test "piped chat preserves pasted lines, command literals and the last line at EOF" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("/paste\r\nline one\r\n\n/clear\n  世界\n/send\nlast")
+        let input = std.io.StdinLineReader.new(std.io.Options {})
+        let turns: Vec<Turn> = []
+        assert read_message(mut input, mut turns, false)? == .Some("line one\n\n/clear\n  世界")
+        assert read_message(mut input, mut turns, false)? == .Some("last")
+        assert read_message(mut input, mut turns, false)?.is_none()
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "chat streams complete Unicode text without HTTP framing or duplicate output on finish" {
+    let g = generation(Options { format: .Text }, 3, 0)
+    let bytes = std.bytes.of_str("☀\n")
+    let out = std.bytes.Bytes.new()
+    append_text(mut g, bytes.view_of()[0..1], false, mut out)
+    assert out.is_empty()
+    append_text(mut g, bytes.view_of()[1..4], false, mut out)
+    assert out.to_str()? == "☀\n"
+    out.clear()
+    append_text(mut g, "hello", false, mut out)
+    finish(mut g, false, mut out)
+    assert out.to_str()? == "hello" && g.text == "☀\nhello"
+    assert g.response.status == "completed"
+}
+
+test "chat filters terminal controls only on terminal output" {
+    provide { std.sys.Stdio.Capture } {
+        let message = "A\u{1b}\u{7}蓝\tB\n"
+        write_reply(message, true)?
+        assert std.sys.Stdio.Capture.stdout_text()? == "A蓝\tB\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        write_reply(message, false)?
+        assert std.sys.Stdio.Capture.stdout_text()? == message
+    }
+}

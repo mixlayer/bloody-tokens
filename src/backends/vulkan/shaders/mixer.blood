@@ -1,0 +1,91 @@
+namespace bloody_tokens
+
+// Each workgroup owns a residual stream. After a branch it applies the
+// saved injection gate while loading the next stream for normalization.
+@derive(Copy, Eq)
+priv enum StreamInput { Embed, Inject, Cached }
+
+priv fn stream_shader(c: Decoder, mode: StreamInput) -> Vec<u32> {
+    let s = group_shader(false, 8)
+    let h = c.hidden
+    let warp = s.value(61, 3, [42])
+    let channel = s.index(warp, 32, s.lane)
+    let lane = s.index(s.x, h, channel)
+    let base = s.index(s.y, mixer_width(c), lane)
+    let output = s.index(s.y, h, channel)
+    let gate = s.read(PARAM, s.offset(s.index(s.y, c.experts.streams, s.x), inject_base(c)))
+    let values: Vec<u32> = []
+    let sum = s.f(0.0)
+    for j in 0..h/256 {
+        let at = s.offset(base, j*256)
+        let residual = s.offset(at, RESIDUAL)
+        let v = if mode == .Embed { s.read(OUTPUT, s.offset(output, j*256)) } else { s.read(PARAM, residual) }
+        if mode == .Inject { v = s.add(v, s.mul(gate, s.read(OUTPUT, s.offset(output, j*256)))) }
+        if mode != .Cached { s.write(PARAM, residual, v) }
+        values.push(v)
+        sum = s.add(sum, s.mul(v, v))
+    }
+    let scale = group_rms(mut s, warp, sum, h, c.epsilon)
+    for j in 0..h/256 {
+        let weight = s.read(STATE, s.offset(lane, j*256))
+        let v = s.mul(s.mul(values[j], scale), weight)
+        let at = s.offset(base, j*256)
+        s.write(INPUT, at, v)
+        s.write(PARAM, s.offset(at, normalized_base(c)), v)
+    }
+    finish_shader(mut s)
+}
+
+// Eight subgroup sums, broadcast to every lane after a workgroup barrier.
+priv fn group_sum(mut s: Spirv, warp: u32, sum: u32) -> u32 {
+    let partial = s.sum(sum)
+    let leader = s.leader()
+    s.emit(62, [s.value(65, 46, [47, warp]), partial])
+    s.join(leader)
+    let scope = s.u(2)
+    s.emit(224, [scope, scope, s.u(0x108)])
+    let lane = s.rem(s.lane, s.u(8))
+    let value = s.value(61, 4, [s.value(65, 46, [47, lane])])
+    let result = s.sum(s.pickf(s.lt(s.lane, s.u(8)), value, s.f(0.0)))
+    s.emit(224, [scope, scope, s.u(0x108)])
+    result
+}
+
+priv fn group_rms(mut s: Spirv, warp: u32, sum: u32, width: u64, eps: f32) -> u32 {
+    let mean = s.mul(group_sum(mut s, warp, sum), s.f(1.0/width.to_f32()))
+    s.math(32, s.add(mean, s.f(eps)))
+}
+
+priv fn mixer_gate_shader(c: Decoder, inject: bool) -> Vec<u32> {
+    let s = compute_shader()
+    let m = c.experts
+    let stride = if inject { m.rank+16 } else { m.rank }
+    let col = s.index(s.x, 32, s.lane)
+    let base = s.index(s.y, stride, col)
+    let scale = s.f(1.0/m.streams.to_f32())
+    s.write(INPUT, s.index(s.y, m.rank, col), s.silu(s.mul(s.read(OUTPUT, base), scale)))
+    if inject {
+        let end = s.when(s.lt(col, s.u(m.streams)))
+        let gate = s.sigmoid(s.mul(s.read(OUTPUT, s.offset(base, m.rank)), scale))
+        s.write(PARAM, s.offset(s.index(s.y, m.streams, col), inject_base(c)), s.mul(gate, s.f(2.0)))
+        s.join(end)
+    }
+    finish_shader(mut s)
+}
+
+priv fn mix_streams_shader(c: Decoder) -> Vec<u32> {
+    let s = compute_shader()
+    let col = s.index(s.x, 32, s.lane)
+    let start = s.index(s.y, mixer_width(c), col)
+    let sum = s.f(0.0)
+    for i in 0..c.experts.streams {
+        let at = s.offset(start, i*c.hidden)
+        let v = s.read(PARAM, s.offset(at, normalized_base(c)))
+        sum = s.add(sum, s.mul(v, s.sigmoid(s.read(OUTPUT, at))))
+    }
+    // Write the final output into a separate buffer. The packed result
+    // overlaps later tokens' source rows if compressed into OUTPUT in place.
+    let dst = s.index(s.y, c.hidden, col)
+    s.write(INPUT, dst, s.mul(sum, s.f(1.0/c.experts.streams.to_f32())))
+    finish_shader(mut s)
+}

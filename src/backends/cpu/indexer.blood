@@ -1,0 +1,45 @@
+namespace bloody_tokens
+
+// Only completed groups enter the index. Apply the first token's rotary
+// phase after averaging the unnormalized keys, including across calls.
+priv fn indexed_positions(s: FullSpec, eps: f32, mut c: Cache, mut mix: [f32],
+    weights: Indexer, rot: [f32]) -> Vec<u64> {
+    let q = s.index
+    let d = q.dim
+    let n = c.state.len()/c.kv
+    let groups = n/q.ratio
+    let tail = n%q.ratio
+    if c.pending.is_empty() { c.pending = zeros(d) }
+    for i in 0..d { c.pending[i] += mix[mix.len()-d+i] }
+    if tail == 0 {
+        for i in 0..d { c.pending[i] /= q.ratio.to_f32() }
+        rope(mut c.pending.view_of_mut(), weights.key, rotation(s, n-q.ratio), eps)
+        for v in c.pending { c.keys.push(v) }
+        for i in 0..d { c.pending[i] = 0.0 }
+    }
+    let limit = q.budget/q.ratio
+    if groups <= limit { return [] }
+    let start = mix.len()-(q.heads+1)*d
+    for h in 0..q.heads {
+        rope(mut mix[start+h*d..start+(h+1)*d], weights.query, rot, eps)
+    }
+    let ranks: Vec<(u32, u64)> = []
+    for i in 0..groups {
+        let score: f32 = 0.0
+        let key = c.keys.view_of()[i*d..(i+1)*d]
+        for h in 0..q.heads {
+            let value = dot(mix[start+h*d..start+(h+1)*d], key)
+            if value > 0.0 { score += value }
+        }
+        // Nonnegative float bits are ordered. The common scale cancels.
+        ranks.push((std.u32.MAX - score.to_bits(), i))
+    }
+    std.slice.sort_unstable<(u32, u64)>(mut ranks.view_of_mut())
+    let picks: Vec<u64> = []
+    for i in 0..limit {
+        let (_, group) = ranks[i]
+        for j in 0..q.ratio { picks.push(group*q.ratio+j) }
+    }
+    for j in n-tail..n { picks.push(j) }
+    picks
+}

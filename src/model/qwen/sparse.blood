@@ -1,0 +1,113 @@
+namespace bloody_tokens
+
+priv struct Mixer {
+    norm: Vec<f32>,
+    down: Matrix,
+    up: Matrix,
+}
+
+priv struct Lexical {
+    shards: Vec<Tensor>,
+    multipliers: Vec<u64>,
+    sizes: Vec<u64>,
+    offsets: Vec<u64>,
+    projection: Matrix,
+    key: Vec<f32>,
+    query: Vec<f32>,
+    norm: Vec<f32>,
+    conv: Vec<f32>,
+}
+
+priv struct Indexer {
+    query: Vec<f32>,
+    key: Vec<f32>,
+}
+
+priv fn mixer_width(c: Decoder) -> u64 { c.experts.streams*c.hidden }
+
+priv fn load_mixer(mut t: Weights, cfg: Decoder, p: str, inject: bool) -> Mixer needs { Backend } fails { ModelError } {
+    let width = mixer_width(cfg)
+    let rank = cfg.experts.rank
+    let parts: Vec<(str, u64)> = [("$p.input_mix_weight_down", rank)]
+    if inject { parts.push(("$p.block_inject_weight", cfg.experts.streams)) }
+    Mixer {
+        norm: vector(mut t, "$p.hc_norm.weight", width, cfg.norm_offset)?,
+        down: matrix(mut t, width, parts, .Control)?,
+        up: matrix(mut t, rank, [("$p.input_mix_weight_up", width)], .Mix)?,
+    }
+}
+
+// The shared expert occupies the final row group, so both projections
+// can use the same dispatch and gather as the selected routed experts.
+priv fn expert_matrix(mut t: Weights, c: Decoder, p: str, down: bool) -> Matrix needs { Backend } fails { ModelError } {
+    let f = c.intermediate
+    let h = c.hidden
+    let cols = if down { f } else { h }
+    let rows = if down { h } else { 2*f }
+    let name = if down { "$p.experts.down_proj" } else { "$p.experts.gate_up_proj" }
+    let tensor = take_tensor(mut t, name)?
+    if tensor.groups != c.experts.count || tensor.rows != rows || tensor.cols != cols || tensor.bytes != 2 {
+        fail bad_model("Wrong expert shape for $name")
+    }
+    let parts: Vec<(str, u64)> = if down { [("$p.shared_expert.down_proj", h)] } else {
+        [("$p.shared_expert.gate_proj", f), ("$p.shared_expert.up_proj", f)]
+    }
+    let m = matrix(mut t, cols, parts, .Embedding)?
+    m.source = .Some(tensor)
+    Backend.prepare_experts(mut m, tensor_data(t.files.view_linear(), tensor))?
+    m
+}
+
+priv fn sparse_mlp(mut t: Weights, c: Decoder, prefix: str) -> Block needs { Backend } fails { ModelError } {
+    let p = "$prefix.mlp"
+    Block {
+        input_norm: [], op: .SwiGLU,
+        mixer: .Some(load_mixer(mut t, c, "$prefix.mlp_hyper_connection", true)?),
+        router: .Some(matrix(mut t, c.hidden, [("$p.gate", c.experts.count), ("$p.shared_expert_gate", 1)], .Control)?),
+        proj: expert_matrix(mut t, c, p, false)?,
+        out: expert_matrix(mut t, c, p, true)?,
+    }
+}
+
+priv fn integer_vector(mut t: Weights, name: str, count: u64) -> Vec<u64> fails { ModelError } {
+    let v = take_tensor(mut t, name)?
+    if v.bytes != 8 || v.groups != 1 || v.rows != 1 || v.cols != count { fail bad_model("Bad I64 vector $name") }
+    let data = tensor_data(t.files.view_linear(), v)
+    let out: Vec<u64> = []
+    for i in 0..count { out.push(std.bytes.load_u64_le(data, i*8)) }
+    out
+}
+
+priv fn load_lexical(mut t: Weights, c: Decoder) -> Lexical needs { Backend } fails { ModelError } {
+    let l = c.lexical
+    let p = "layers.${l.layer-1}.ple"
+    let table = "$p.ple_embedding"
+    let n = l.heads*2
+    let shards: Vec<Tensor> = []
+    for i in 0..l.shards {
+        let v = take_tensor(mut t, "$table.ngram_embedding.shard_$i.weight")?
+        if v.bytes != 2 || v.groups != 1 || v.cols != c.hidden/n || (i > 0 && v.rows != shards[0].rows) {
+            fail bad_model("Wrong n-gram shard shape at $i")
+        }
+        shards.push(v)
+    }
+    let sizes = integer_vector(mut t, "$table.ngram_heads_vocab_sizes", n)?
+    let offsets = integer_vector(mut t, "$table.ngram_heads_offsets", n)?
+    let multipliers = integer_vector(mut t, "$table.layer_multipliers", 3)?
+    for k in multipliers {
+        if k == 0 || k > 0x7fffffffffffffff/c.vocab { fail bad_model("Invalid n-gram multiplier") }
+    }
+    let end = shards[0].rows*l.shards
+    for i in 0..n {
+        if sizes[i] == 0 || sizes[i] > end || offsets[i] > end-sizes[i] { fail bad_model("Invalid n-gram offsets") }
+    }
+    let w = mixer_width(c)
+    Lexical {
+        shards, sizes, offsets, multipliers,
+        projection: matrix(mut t, c.hidden, [("$p.key_proj", w), ("$p.value_proj", c.hidden)], .Mix)?,
+        key: vector(mut t, "$p.norm_key.weight", w, c.norm_offset)?,
+        query: vector(mut t, "$p.norm_query.weight", w, c.norm_offset)?,
+        norm: vector(mut t, "$p.norm_conv.weight", w, c.norm_offset)?,
+        conv: vector(mut t, "$p.conv1d.weight", w*l.taps, 0.0)?,
+    }
+}

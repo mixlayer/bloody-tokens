@@ -1,0 +1,80 @@
+namespace bloody_tokens
+
+// Four disjoint regions follow the residual streams. These values survive
+// the scratch reuse between adjacent matrix multiplies.
+priv fn normalized_base(c: Decoder) -> u64 { RESIDUAL + GPU_BATCH*mixer_width(c) }
+priv fn inject_base(c: Decoder) -> u64 { normalized_base(c) + GPU_BATCH*mixer_width(c) }
+priv fn lexical_base(c: Decoder) -> u64 { inject_base(c) + GPU_BATCH*c.experts.streams }
+priv fn route_base(c: Decoder) -> u64 { lexical_base(c) + GPU_BATCH*c.hidden }
+priv fn sparse_words(c: Decoder) -> u64 { expert_layout(c).total+1 }
+
+priv fn route_shader(c: Decoder) -> Vec<u32> {
+    let s = compute_shader()
+    let m = c.experts
+    let count = m.active+1
+    let row = s.times(s.x, s.u((m.count+16)/16*16))
+    let out = s.index(s.x, count*2, s.u(route_base(c)))
+    let stride = s.param(1)
+    let seq = s.sequence(s.quot(s.x, stride))
+    let valid = s.lt(s.rem(s.x, stride), seq.count)
+    let scores: Vec<u32> = []
+    let ids: Vec<u32> = []
+    for i in 0..m.count/32 {
+        let id = s.offset(s.lane, i*32)
+        ids.push(id)
+        scores.push(s.read(OUTPUT, s.plus(row, id)))
+    }
+    let empty = s.f(-1.0e30)
+    let missing = s.u(0xffffffff)
+    let selected: Vec<u32> = []
+    let weights: Vec<u32> = []
+    let first = empty
+    let total = s.f(0.0)
+    for i in 0..m.active {
+        let best = empty
+        for x in scores { best = s.maxf(best, x) }
+        let peak = s.max_group(best)
+        if i == 0 { first = peak }
+        let index = missing
+        for j in 0..scores.len() {
+            let k = scores.len()-1-j
+            index = s.pick(s.value(180, 2, [scores[k], peak]), ids[k], index)
+        }
+        let id = s.min_group(index)
+        let prob = s.exp(s.sub(peak, first))
+        selected.push(id)
+        weights.push(prob)
+        total = s.add(total, prob)
+        for j in 0..scores.len() { scores[j] = s.pickf(s.eq(ids[j], id), empty, scores[j]) }
+    }
+    let end = s.leader()
+    for i in 0..m.active {
+        s.write(PARAM, s.offset(out, 2*i), s.value(124, 4, [s.pick(valid, selected[i], missing)]))
+        s.write(PARAM, s.offset(out, 2*i+1), s.divide(weights[i], total))
+    }
+    s.write(PARAM, s.offset(out, 2*m.active), s.value(124, 4, [s.pick(valid, s.u(m.count), missing)]))
+    s.write(PARAM, s.offset(out, 2*m.active+1), s.sigmoid(s.read(OUTPUT, s.offset(row, m.count))))
+    s.join(end)
+    finish_shader(mut s)
+}
+
+priv fn expert_sum_shader(c: Decoder, grouped: bool) -> Vec<u32> {
+    let s = compute_shader()
+    let n = c.experts.active+1
+    let col = s.index(s.x, 32, s.lane)
+    let stride = s.param(1)
+    let seq = s.sequence(s.quot(s.y, stride))
+    let live = s.when(s.lt(s.rem(s.y, stride), seq.count))
+    let start = s.offset(col, GPU_BATCH*c.hidden)
+    let at = s.index(s.y, n*2, s.u(route_base(c)+1))
+    let sum = s.f(0.0)
+    for i in 0..n {
+        let job = s.index(s.y, n, s.u(i))
+        let row = if grouped { s.uint_at(s.offset(job, expert_layout(c).rows)) } else { job }
+        let y = s.read(OUTPUT, s.index(row, c.hidden, start))
+        sum = s.add(sum, s.mul(y, s.read(PARAM, s.offset(at, i*2))))
+    }
+    s.write(OUTPUT, s.index(s.y, c.hidden, col), sum)
+    s.join(live)
+    finish_shader(mut s)
+}

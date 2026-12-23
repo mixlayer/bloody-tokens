@@ -1,0 +1,101 @@
+namespace bloody_tokens
+
+priv const TOP_K: u64 = 20
+priv const RESULT: u64 = 8
+
+// A pass merges 32 sorted lists per subgroup, preserving the lower token
+// ID on ties. The first pass treats each vocabulary logit as a one-item list.
+// Scratch in INPUT is disjoint between levels, including all concurrent rows.
+priv fn sampling_scratch(vocab: u64) -> u64 {
+    let count = vocab
+    let words: u64 = 0
+    while count > 1 {
+        count = (count+31)/32
+        words += count * TOP_K * 2
+    }
+    words
+}
+
+priv fn candidates_shader(count: u64, k: u64, src: u64, dst: u64, first: bool) -> Vec<u32> {
+    let s = compute_shader()
+    let groups = (count+31)/32
+    let lane = s.index(s.x, 32, s.lane)
+    let valid = s.lt(lane, s.u(count))
+    let safe = s.pick(valid, lane, s.u(0))
+    let index = s.index(s.y, count, safe)
+    let base = s.index(index, 2*k, s.u(src))
+    let out = s.index(s.index(s.y, groups, s.x), 2*k, s.u(dst))
+    let empty = s.f(-1.0e30)
+    let sentinel = s.u(0xffffffff)
+    let score = if first { s.read(OUTPUT, index) } else { s.read(INPUT, base) }
+    let token = if first { safe } else { s.value(124, 3, [s.read(INPUT, s.offset(base, 1))]) }
+    score = s.pickf(valid, score, empty)
+    token = s.pick(valid, token, sentinel)
+    let cursor = base
+    for i in 0..k {
+        let peak = s.max_group(score)
+        let tied = s.value(180, 2, [score, peak])
+        let id = s.min_group(s.pick(tied, token, sentinel))
+        let end = s.leader()
+        let bits = s.value(124, 4, [id])
+        if k == 1 && groups == 1 {
+            s.write(PARAM, s.offset(s.y, RESULT), bits)
+        } else {
+            s.write(INPUT, s.offset(out, i*2), peak)
+            s.write(INPUT, s.offset(out, i*2+1), bits)
+        }
+        s.join(end)
+        if i+1 < k {
+            let won = s.eq(token, id)
+            if first {
+                score = s.pickf(won, empty, score)
+                token = s.pick(won, sentinel, token)
+            } else {
+                cursor = s.pick(won, s.offset(cursor, 2), cursor)
+                score = s.pickf(valid, s.read(INPUT, cursor), empty)
+                token = s.pick(valid, s.value(124, 3, [s.read(INPUT, s.offset(cursor, 1))]), sentinel)
+            }
+        }
+    }
+    finish_shader(mut s)
+}
+
+// Same counter permutation as the CPU sampler. Parameters are by request,
+// so scheduling another slot cannot advance this slot's random sequence.
+priv fn shader_uniform(mut s: Spirv, params: u32) -> u32 {
+    let seed = s.value(124, 3, [s.read(PARAM, s.offset(params, 2))])
+    let step = s.value(124, 3, [s.read(PARAM, s.offset(params, 3))])
+    let x = s.plus(seed, step)
+    let state = s.offset(s.times(x, s.u(747796405)), 2891336453)
+    let shift = s.offset(s.value(194, 3, [state, s.u(28)]), 4)
+    let mix = s.value(198, 3, [s.value(194, 3, [state, shift]), state])
+    let word = s.times(mix, s.u(277803737))
+    let bits = s.value(198, 3, [s.value(194, 3, [word, s.u(22)]), word])
+    let high = s.value(112, 4, [s.value(194, 3, [bits, s.u(8)])])
+    s.mul(high, s.f(1.0 / 16777216.0))
+}
+
+priv fn nucleus_shader(src: u64) -> Vec<u32> {
+    let s = compute_shader()
+    let params = s.index(s.y, 4, s.u(SEQUENCES))
+    let temperature = s.read(PARAM, params)
+    let top_p = s.read(PARAM, s.offset(params, 1))
+    let start = s.index(s.y, TOP_K*2, s.u(src))
+    let peak = s.read(INPUT, start)
+    let valid = s.lt(s.lane, s.u(TOP_K))
+    let at = s.index(s.pick(valid, s.lane, s.u(0)), 2, start)
+    let scaled = s.divide(s.sub(s.read(INPUT, at), peak), temperature)
+    let weight = s.pickf(valid, s.exp(scaled), s.f(0.0))
+    let cdf = s.value(350, 4, [SCOPE_SUBGROUP, 1, weight]) // inclusive scan
+    let total = s.max_group(cdf)
+    let keep = s.value(190, 2, [cdf, s.mul(total, top_p)])
+    let mass = s.value(355, 4, [SCOPE_SUBGROUP, 0, s.pickf(keep, cdf, total)])
+    let draw = s.mul(shader_uniform(mut s, params), mass)
+    let over = s.value(186, 2, [cdf, draw])
+    let choice = s.min_group(s.pick(over, s.lane, s.u(TOP_K-1)))
+    let end = s.leader()
+    let id = s.read(INPUT, s.index(choice, 2, s.offset(start, 1)))
+    s.write(PARAM, s.offset(s.y, RESULT), id)
+    s.join(end)
+    finish_shader(mut s)
+}

@@ -1,0 +1,62 @@
+namespace bloody_tokens
+
+@derive(Copy)
+priv struct ExpertSpec {
+    count: u64 = 0,
+    active: u64 = 0,
+    streams: u64 = 1,
+    rank: u64 = 0,
+}
+
+@derive(Copy)
+priv struct LexicalSpec {
+    layer: u64 = 0,
+    heads: u64 = 0,
+    shards: u64 = 0,
+    taps: u64 = 0,
+}
+
+@derive(Copy)
+priv struct IndexSpec {
+    budget: u64 = 0,
+    heads: u64 = 0,
+    dim: u64 = 0,
+    ratio: u64 = 0,
+}
+
+priv fn qwen_sparse_config(mut c: Decoder, v: std.json.Value) fails { ModelError } {
+    let m = ExpertSpec {
+        count: dimension(v, "num_experts")?, active: dimension(v, "num_experts_per_tok")?,
+        streams: dimension(v, "hc_count")?, rank: dimension(v, "hc_lowrank")?,
+    }
+    if m.count > 256 || m.active > m.count || m.active > 16 || m.streams < 2 || m.streams > 8 ||
+        m.rank > 1024 || m.rank%8 != 0 || dimension(v, "shared_expert_intermediate_size")? != c.intermediate ||
+        field(v, "norm_topk_prob").as_bool() == .Some(false) || c.tied || !c.full.gated {
+        fail bad_model("Unsupported Qwen4 expert, residual or embedding layout")
+    }
+    c.experts = m
+    let layers = field(v, "ple_layer_ids")
+    let lex = LexicalSpec {
+        layer: (layers.at(0) ?? std.json.Value.Null).as_u64() ?? 0,
+        heads: dimension(v, "heads_per_ngram")?, shards: dimension(v, "split_ngram_parts")?,
+        taps: dimension(v, "ple_conv_kernel_size")?,
+    }
+    if layers.len() != 1 || lex.layer == 0 || lex.layer > c.layers.len() ||
+        dimension(v, "ple_embed_dim")? != c.hidden || dimension(v, "ngram_size")? != 3 ||
+        c.hidden%(lex.heads*2) != 0 || lex.shards > 1024 || lex.taps < 2 || lex.taps > 8 {
+        fail bad_model("Unsupported Qwen4 n-gram embedding layout")
+    }
+    c.lexical = lex
+    let index = IndexSpec {
+        budget: dimension(v, "indexer_budget")?, heads: dimension(v, "indexer_n_heads")?,
+        dim: dimension(v, "indexer_head_dim")?, ratio: dimension(v, "indexer_compress_ratio")?,
+    }
+    if index.budget%index.ratio != 0 || index.budget > c.max_positions || index.heads > 16 || index.dim < c.full.rotary ||
+        index.dim > 512 || index.dim%8 != 0 || index.ratio > 16 || dimension(v, "indexer_kv_heads")? != 1 {
+        fail bad_model("Unsupported Qwen4 attention index layout")
+    }
+    c.full.index = index
+    let gate = field(v, "output_gate_type").as_str() ?? "silu"
+    if gate != "sigmoid" && gate != "silu" { fail bad_model("Unsupported DeltaNet output gate") }
+    c.delta.sigmoid_gate = gate == "sigmoid"
+}

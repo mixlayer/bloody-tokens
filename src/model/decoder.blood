@@ -1,0 +1,120 @@
+namespace bloody_tokens
+
+// A residual branch is RMSNorm → input projection → operation → output
+// projection → add. Architecture loaders choose their order and weights.
+priv enum Operation {
+    SwiGLU,
+    Full { q_norm: Vec<f32>, k_norm: Vec<f32> },
+    Delta {
+        conv: Vec<f32>, decay: Vec<f32>, bias: Vec<f32>, norm: Vec<f32>,
+    },
+}
+
+priv struct Block {
+    input_norm: Vec<f32>,
+    proj: Matrix,
+    op: Operation,
+    out: Matrix,
+    sets: Vec<u64> = [],
+    mixer_set: u64 = 0,
+    mixer: Option<Mixer> = .None,
+    router: Option<Matrix> = .None,
+    indexer: Option<Indexer> = .None,
+}
+
+priv struct Predictor {
+    embed_norm: Vec<f32>,
+    hidden_norm: Vec<f32>,
+    fc: Matrix,
+    stack: Stack,
+    norm: Vec<f32>,
+}
+
+priv linear struct Network {
+    files: Vec<std.ReadMap>,
+    config: Decoder,
+    predictor: Option<Predictor>,
+    head: Option<Matrix>,
+    embed: Matrix,
+    stack: Stack,
+    norm: Vec<f32>,
+}
+
+priv fn close_network(move net: Network) {
+    let Network { files, .. } = move net
+    close_maps(move files)
+}
+
+priv struct Cache {
+    kv: u64 = 0,
+    pending: Vec<f32> = [],
+    keys: Vec<f32> = [],
+    history: Vec<f32> = [],
+    state: Vec<f32> = [],
+}
+
+@derive(Copy)
+priv struct Sequence {
+    previous: TokenContext = TokenContext {},
+    slot: u64 = 0, bank: u64 = 0, pos: u64 = 0, count: u64 = 0,
+}
+
+priv struct Cursor {
+    previous: TokenContext = TokenContext {},
+    lexical: Vec<f32> = [],
+    group: Vec<Sequence> = [],
+    // The CPU grows KV vectors on demand. GPU storage is reserved per slot.
+    layers: Vec<Cache> = [],
+    undo: Vec<Cache> = [],
+    slot: u64 = 0,
+    bank: u64 = 0,
+}
+
+priv fn rollback(mut cursor: Cursor) {
+    // The GPU stores speculative prefixes in reverse order around a ring.
+    // The next position overwrites any rejected KV entries in place.
+    cursor.bank = (cursor.bank + 1)%4
+    for j in 0..cursor.layers.len() {
+        let i = cursor.layers.len() - j - 1
+        if cursor.layers[i].state.is_empty() { continue }
+        let width = cursor.layers[i].kv
+        if width != 0 {
+            let n = cursor.layers[i].history.len() - width
+            cursor.layers[i].history.truncate(n)
+            cursor.layers[i].state.truncate(n)
+        } else {
+            let .Ok(saved) = (try cursor.undo.pop()) else { return }
+            cursor.layers[i] = move saved
+        }
+    }
+}
+
+priv fn embeddings(net: Network, tokens: [u64]) -> Vec<f32> {
+    let width = net.config.hidden
+    let x = zeros(tokens.len() * width)
+    for t in 0..tokens.len() {
+        for i in 0..width { x[t*width+i] = bf16(net.embed.data.view_of(), tokens[t] * width + i) }
+    }
+    x
+}
+
+priv fn forward(net: Network, mut state: Cursor, pos: u64, tokens: [u64], verify: bool) -> Vec<f32> needs { Backend } {
+    let x = embeddings(net, tokens)
+    let files = net.files.view_linear()
+    let features = lexical_inputs(net, files, mut state, pos, tokens)
+    Backend.run_stack(net.config, net.stack, files, features, mut state, pos, mut x.view_of_mut(), verify)
+    x
+}
+
+priv fn choose(net: Network, hidden: [f32], weights: [f32], sampling: Sampling) -> Vec<u64> needs { Backend } {
+    choose_rows(net, hidden, weights, [sampling])
+}
+
+priv fn choose_rows(net: Network, hidden: [f32], weights: [f32], sampling: [Sampling]) -> Vec<u64> needs { Backend } {
+    if weights.is_empty() {
+        if net.head is .Some(head) { return Backend.select(head, hidden, sampling) }
+    }
+    let x = norm_batch(hidden, weights, net.config.epsilon)
+    if net.head is .Some(head) { return Backend.select(head, x, sampling) }
+    Backend.select(net.embed, x, sampling)
+}

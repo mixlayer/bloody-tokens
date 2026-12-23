@@ -1,0 +1,140 @@
+namespace bloody_tokens
+
+// Each live connection can have at most one undelivered step. Do not
+// advance it again until the HTTP layer has consumed its previous output.
+priv fn batchable(j: Job, limit: u64, prefill: bool, speculate: bool, sampled: bool) -> bool {
+    !j.ready && j.prefill_hidden.is_empty() &&
+        (j.generation.response.temperature > 0.0) == sampled && j.speculate == speculate &&
+        (if prefill { j.pos < j.prompt.len() && j.prompt.len()-j.pos <= limit }
+         else { j.pos >= j.prompt.len() })
+}
+
+priv fn schedule(net: Network, tok: Tokenizer, mut jobs: Map<u64, Job>, key: u64, now: u64,
+    mut out: std.bytes.Bytes) -> http.PullStep needs { Backend } {
+    let .Some(current) = jobs.remove(key) else { return .Abort }
+    if current.ready {
+        out.push_bytes(current.pending.view_of())
+        if current.done { return .Done }
+        current.pending.clear()
+        current.ready = false
+        jobs.insert(key, move current)
+        return .Wait
+    }
+    // Let the reactor admit other connections from the same burst.
+    if current.pos == 0 && now < current.collect_until && jobs.len()+1 < Backend.group_size() {
+        jobs.insert(key, move current)
+        return .Wait
+    }
+    let keys: Vec<u64> = []
+    let sampled = current.generation.response.temperature > 0.0
+    let prefill = current.pos < current.prompt.len()
+    if !jobs.is_empty() && Backend.group_size() > 1 {
+        let limit = Backend.prefill_size()/Backend.group_size()
+        if batchable(current, limit, prefill, current.speculate, sampled) {
+            for id in jobs.keys_view() {
+                if jobs.get_view(id) is .Some(other) && batchable(other, limit, prefill, current.speculate, sampled) {
+                    keys.push(id)
+                    if keys.len()+1 == Backend.group_size() { break }
+                }
+            }
+        }
+    }
+    if keys.is_empty() {
+        let step = progress(net, tok, mut current, mut out)
+        if step != .Done { jobs.insert(key, move current) }
+        return step
+    }
+    let group: Vec<Job> = []
+    group.push(move current)
+    for id in keys {
+        if jobs.remove(id) is .Some(other) { group.push(move other) }
+    }
+    advance_group(net, tok, mut group.view_of_mut(), prefill)
+    for j in 0..keys.len() {
+        let .Ok(other) = (try group.pop()) else { return .Abort }
+        jobs.insert(keys[keys.len()-1-j], move other)
+    }
+    let .Ok(first) = (try group.pop()) else { return .Abort }
+    out.push_bytes(first.pending.view_of())
+    if first.done { return .Done }
+    first.pending.clear()
+    first.ready = false
+    jobs.insert(key, move first)
+    .Wait
+}
+
+// Pack equal-width rows for dense kernels. The count in each sequence
+// bounds all persistent writes, including rejected and padded positions.
+priv fn advance_group(net: Network, tok: Tokenizer, mut jobs: [Job], prefill: bool) needs { Backend } {
+    let h = net.config.hidden
+    let size: u64 = if jobs.len() <= 2 { 2 } else { 4 }
+    let verify = !prefill && jobs[0].speculate
+    let width: u64 = if verify { 2 } else { 1 }
+    if prefill {
+        width = 4
+        for j in jobs { while width < j.prompt.len()-j.pos { width *= 2 } }
+    }
+    let ids = Vec.filled<u64>(size*width, 0)
+    let options = Vec.filled<Sampling>(size, options_for(jobs[0]))
+    let cursor = Cursor { group: Vec.filled<Sequence>(size, Sequence {}) }
+    for i in 0..jobs.len() {
+        let start = i*width
+        let pos = jobs[i].pos
+        options[i] = options_for(jobs[i])
+        let count = if prefill { jobs[i].prompt.len()-pos } else { width }
+        cursor.group[i] = Sequence { pos, count, previous: jobs[i].cache.previous, slot: jobs[i].cache.slot, bank: jobs[i].cache.bank }
+        if prefill {
+            for t in 0..count { ids[start+t] = jobs[i].prompt[pos+t] }
+        } else {
+            ids[start] = jobs[i].token
+            if verify { ids[start+1] = jobs[i].drafts[0] }
+        }
+    }
+    let hidden = forward(net, mut cursor, 0, ids, false)
+    let scores = if prefill { choose_rows(net, final_rows(hidden, cursor.group, width, h), net.norm, options) }
+        else { choose_rows(net, hidden, net.norm, options) }
+    let next = Vec.filled<u64>(size*width, 0)
+    let need_draft = false
+    for i in 0..jobs.len() {
+        let seq = cursor.group[i]
+        jobs[i].cache.previous = seq.previous
+        let start = i*width
+        let at = if prefill { i } else { start }
+        let count: u64 = if verify { 2 } else { 1 }
+        let output = std.bytes.Bytes.new()
+        if jobs[i].generation.format == .Events && jobs[i].generation.sequence == 0 {
+            start_events(mut jobs[i].generation, mut output)
+        }
+        jobs[i].pos += seq.count
+        jobs[i].ready = true
+        if Backend.failed() {
+            finish(mut jobs[i].generation, true, mut output)
+            jobs[i].done = true
+        } else {
+            jobs[i].done = !accept(tok, mut jobs[i], scores.view_of()[at..at+count], verify, mut output)
+        }
+        jobs[i].pending = move output
+        let kept = jobs[i].pos-seq.pos
+        cursor.group[i].count = if jobs[i].done { 0 } else { kept }
+        if jobs[i].done { continue }
+        need_draft = true
+        for t in 1..kept { next[start+t-1] = ids[start+t] }
+        next[start+kept-1] = jobs[i].token
+    }
+    if !need_draft || !jobs[0].speculate || Backend.failed() { return }
+    let .Some(p) = net.predictor else { return }
+    let prior = hidden.view_of()
+    let x = predict_hidden(net, p, mut cursor, 0, prior, next)
+    let drafts = choose(net, final_rows(x, cursor.group, width, h), p.norm, Sampling { proposal: true })
+    for i in 0..jobs.len() { jobs[i].drafts[0] = drafts[i]; jobs[i].drafted = 1 }
+}
+
+priv fn final_rows(hidden: [f32], group: [Sequence], width: u64, h: u64) -> Vec<f32> {
+    let selected = zeros(group.len()*h)
+    for i in 0..group.len() {
+        if group[i].count == 0 { continue }
+        let base = (i*width + group[i].count - 1)*h
+        for k in 0..h { selected[i*h+k] = hidden[base+k] }
+    }
+    selected
+}

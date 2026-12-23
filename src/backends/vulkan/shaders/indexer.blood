@@ -1,0 +1,144 @@
+namespace bloody_tokens
+
+// Index keys follow the ordinary KV rows in each slot. After the last
+// token of a group arrives its first key becomes the compressed key.
+priv fn index_keys(mut s: Spirv, hidden: u64, f: FullSpec, slot: u32) -> u32 {
+    let start = cache_base(mut s, hidden, f, slot)
+    s.plus(start, s.times(s.param(0), s.u(2*full_kv(f))))
+}
+
+priv fn index_compress_shader(hidden: u64, f: FullSpec, eps: f32) -> Vec<u32> {
+    let s = compute_shader()
+    let q = f.index
+    let stride = s.param(1)
+    let seq = s.sequence(s.quot(s.y, stride))
+    let row = s.rem(s.y, stride)
+    let live = s.when(s.lt(row, seq.count))
+    let n = s.offset(s.plus(seq.pos, row), 1)
+    let ready = s.when(s.eq(s.rem(n, s.u(q.ratio)), s.u(0)))
+    let pos = s.minus(n, s.u(q.ratio))
+    let keys = index_keys(mut s, hidden, f, seq.slot)
+    let base = s.index(pos, q.dim, s.plus(keys, s.lane))
+    let values: Vec<u32> = []
+    for i in 0..q.dim/32 {
+        let v = s.f(0.0)
+        for j in 0..q.ratio { v = s.add(v, s.read(STATE, s.offset(base, j*q.dim+i*32))) }
+        values.push(s.mul(v, s.f(1.0/q.ratio.to_f32())))
+    }
+    normalize_rotate(mut s, f, hidden, eps, pos, kv_offset(hidden, f)-q.dim, mut values)
+    for i in 0..values.len() { s.write(STATE, s.offset(base, i*32), values[i]) }
+    s.join(ready)
+    s.join(live)
+    finish_shader(mut s)
+}
+
+// One subgroup scores several keys per query, reusing normalized query
+// vectors. The common factor 1/sqrt(dim) does not change the ranking.
+priv const INDEX_WORKERS: u64 = 64
+
+priv fn index_score_shader(hidden: u64, f: FullSpec, eps: f32) -> Vec<u32> {
+    let s = compute_shader()
+    let q = f.index
+    let stride = s.param(1)
+    let seq = s.sequence(s.quot(s.y, stride))
+    let row = s.rem(s.y, stride)
+    let pos = s.plus(seq.pos, row)
+    let groups = s.quot(s.offset(pos, 1), s.u(q.ratio))
+    let live = s.when(s.lt(row, seq.count))
+    let needed = s.when(s.lt(s.u(q.budget/q.ratio), groups))
+    let keys = index_keys(mut s, hidden, f, seq.slot)
+    let start = s.index(s.y, full_rows(f), s.offset(s.lane, full_rows(f)-(q.heads+1)*q.dim))
+    let query: Vec<u32> = []
+    for h in 0..q.heads {
+        let v: Vec<u32> = []
+        for i in 0..q.dim/32 { v.push(s.read(OUTPUT, s.offset(start, h*q.dim+i*32))) }
+        normalize_rotate(mut s, f, hidden, eps, pos, kv_offset(hidden, f)-2*q.dim, mut v)
+        for x in v { query.push(x) }
+    }
+    let scores = s.times(s.y, s.quot(s.param(0), s.u(q.ratio)))
+    let lp = s.begin_loop(s.x, groups)
+    let at = s.index(lp.index, q.ratio*q.dim, s.plus(keys, s.lane))
+    let score = s.f(0.0)
+    let key: Vec<u32> = []
+    for i in 0..q.dim/32 { key.push(s.read(STATE, s.offset(at, i*32))) }
+    for h in 0..q.heads {
+        let v = s.f(0.0)
+        for i in 0..q.dim/32 { v = s.add(v, s.mul(query[h*(q.dim/32)+i], key[i])) }
+        score = s.add(score, s.maxf(s.sum(v), s.f(0.0)))
+    }
+    let leader = s.leader()
+    s.write(INPUT, s.plus(scores, lp.index), score)
+    s.join(leader)
+    s.end_loop(lp, INDEX_WORKERS)
+    s.join(needed)
+    s.join(live)
+    finish_shader(mut s)
+}
+
+// Find the kth largest nonnegative float via its ordered bits. This uses
+// bounded scratch per row even when the context grows to 262144 tokens.
+priv fn index_select_shader(f: FullSpec) -> Vec<u32> {
+    let s = compute_shader()
+    let q = f.index
+    let stride = s.param(1)
+    let seq = s.sequence(s.quot(s.y, stride))
+    let row = s.rem(s.y, stride)
+    let live = s.when(s.lt(row, seq.count))
+    let groups = s.quot(s.offset(s.plus(seq.pos, row), 1), s.u(q.ratio))
+    let limit = s.u(q.budget/q.ratio)
+    let needed = s.when(s.lt(limit, groups))
+    let scores = s.times(s.y, s.quot(s.param(0), s.u(q.ratio)))
+    let cutoff = s.local(3, s.u(0))
+    let bit = s.begin_loop(s.u(0), s.u(31))
+    let mask = s.value(194, 3, [s.u(0x40000000), bit.index])
+    let probe = s.plus(s.getu(cutoff), mask)
+    let hits = s.local(3, s.u(0))
+    let candidates = s.begin_loop(s.lane, groups)
+    let value = s.value(124, 3, [s.read(INPUT, s.plus(scores, candidates.index))])
+    s.put(hits, s.plus(s.getu(hits), s.pick(s.lt(value, probe), s.u(0), s.u(1))))
+    s.end_loop(candidates, 32)
+    let count = s.count(s.getu(hits))
+    s.put(cutoff, s.pick(s.lt(count, limit), s.getu(cutoff), probe))
+    s.end_loop(bit, 1)
+    let threshold = s.getu(cutoff)
+    let dest = s.index(s.y, q.budget/q.ratio, s.u(selection_offset(f)))
+    let used = s.local(3, s.u(0))
+    // Prefix sums compact strictly higher scores first, then ties in
+    // ascending position order. Keep each group intact for the KV gather.
+    for pass in 0..2 {
+        let lp = s.begin_loop(s.u(0), groups)
+        let group = s.plus(lp.index, s.lane)
+        let valid = s.lt(group, groups)
+        let at = s.plus(scores, s.pick(valid, group, s.u(0)))
+        let score = s.value(124, 3, [s.read(INPUT, at)])
+        let include = if pass == 0 { s.lt(threshold, score) } else { s.eq(score, threshold) }
+        let take = s.pick(valid, s.pick(include, s.u(1), s.u(0)), s.u(0))
+        let offset = s.value(349, 3, [SCOPE_SUBGROUP, 2, take])
+        let index = s.plus(s.getu(used), offset)
+        let keep = s.when(s.eq(take, s.u(1)))
+        let fits = s.when(s.lt(index, limit))
+        s.write(OUTPUT, s.plus(dest, index), s.value(124, 4, [group]))
+        s.join(fits)
+        s.join(keep)
+        s.put(used, s.plus(s.getu(used), s.count(take)))
+        s.end_loop(lp, 32)
+    }
+    s.join(needed)
+    s.join(live)
+    finish_shader(mut s)
+}
+
+priv fn indexed_key(mut s: Spirv, f: FullSpec, row: u32, length: u32, token: u32) -> u32 {
+    let q = f.index
+    if q.budget == 0 { return token }
+    let result = s.local(3, token)
+    let indexed = s.when(s.lt(s.u(q.budget+q.ratio-1), length))
+    let in_budget = s.lt(token, s.u(q.budget))
+    let group = s.quot(s.pick(in_budget, token, s.u(0)), s.u(q.ratio))
+    let at = s.index(row, q.budget/q.ratio, s.offset(group, selection_offset(f)))
+    let selected = s.value(124, 3, [s.read(OUTPUT, at)])
+    let physical = s.pick(in_budget, selected, s.quot(length, s.u(q.ratio)))
+    s.put(result, s.index(physical, q.ratio, s.rem(token, s.u(q.ratio))))
+    s.join(indexed)
+    s.getu(result)
+}

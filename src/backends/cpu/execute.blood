@@ -1,0 +1,96 @@
+namespace bloody_tokens
+
+priv layer Cpu(threads: u64): Backend needs { std.tasks.Tasks } {
+    fn group_size() -> u64 { 1 }
+    fn prefill_size() -> u64 { 4 }
+    fn failed() -> bool { false }
+    fn close() {}
+    fn prepare(mut _m: Matrix) fails { ModelError } {}
+    fn prepare_experts(mut _m: Matrix, _data: [u8]) fails { ModelError } {}
+    fn bind_block(_cfg: Decoder, mut _block: Block) fails { ModelError } {}
+    fn compile(_cfg: Decoder, mut _stack: Stack) fails { ModelError } {}
+    fn mul(m: Matrix, x: [f32]) -> Vec<f32> { cpu_project(threads, m, x) }
+
+    fn run_stack(cfg: Decoder, stack: Stack, files: [std.ReadMap], features: [f32], mut state: Cursor, pos: u64, mut x: [f32], verify: bool) {
+        if state.layers.is_empty() {
+            for block in stack.blocks {
+                match block.op {
+                    .SwiGLU => state.layers.push(Cache {}),
+                    .Full { .. } => state.layers.push(Cache { kv: full_kv(cfg.full) }),
+                    .Delta { .. } => state.layers.push(Cache {
+                        history: zeros(delta_history(cfg.delta)), state: zeros(delta_memory(cfg.delta)),
+                    }),
+                }
+            }
+        }
+        state.undo.clear()
+        let rot: Vec<Vec<f32>> = []
+        for i in 0..x.len()/cfg.hidden { rot.push(rotation(cfg.full, pos + i)) }
+        let streams: Vec<f32> = []
+        if stack.mixer.is_some() {
+            streams = zeros(x.len()*cfg.experts.streams)
+            for j in 0..streams.len() { streams[j] = x[j/mixer_width(cfg)*cfg.hidden+j%cfg.hidden] }
+        }
+        for i in 0..stack.blocks.len() {
+            let b = stack.blocks.view_of()[i]
+            if cfg.lexical.layer != 0 && i == (cfg.lexical.layer-1)*2 && stack.lexical is .Some(lex) {
+                cpu_lexical(threads, cfg, lex, features, mut streams.view_of_mut(), mut state.lexical)
+            }
+            if b.mixer is .Some(m) {
+                let (input, gates) = cpu_mix(threads, cfg, streams, m, true)
+                let out = if b.router is .Some(router) {
+                    cpu_sparse(threads, cfg, b, router, files, input)
+                } else {
+                    cpu_branch(threads, cfg, b, mut state.layers[i], input, rot, verify, mut state.undo)
+                }
+                for j in 0..streams.len() {
+                    streams[j] += out[j/mixer_width(cfg)*cfg.hidden+j%cfg.hidden]*gates[j/cfg.hidden]
+                }
+            } else {
+                let input = norm_batch(x, b.input_norm, cfg.epsilon)
+                let out = cpu_branch(threads, cfg, b, mut state.layers[i], input, rot, verify, mut state.undo)
+                for j in 0..x.len() { x[j] += out[j] }
+            }
+        }
+        if stack.mixer is .Some(last) {
+            let (out, _) = cpu_mix(threads, cfg, streams, last, false)
+            for i in 0..x.len() { x[i] = out[i] }
+        }
+    }
+
+    fn select(head: Matrix, x: [f32], sampling: [Sampling]) -> Vec<u64> {
+        let logits = cpu_project(threads, head, x)
+        let ids: Vec<u64> = []
+        for i in 0..x.len()/head.cols { ids.push(sample(logits.view_of()[i*head.rows..(i+1)*head.rows], sampling[i%sampling.len()])) }
+        ids
+    }
+}
+
+// A batch shares the large projection reads across positions. Attention still
+// advances in causal order. Only verification can require rolling back a step.
+priv fn cpu_branch(threads: u64, cfg: Decoder, block: Block, mut cache: Cache, input: [f32], rot: [Vec<f32>],
+    verify: bool, mut undo: Vec<Cache>) -> Vec<f32> needs { std.tasks.Tasks } {
+    let n = rot.len()
+    let mix = cpu_project(threads, block.proj, input)
+    let context = zeros(n * block.out.cols)
+    for t in 0..n {
+        let width = block.proj.rows
+        let row = mix.slice_mut(t * width, (t+1) * width)
+        // A rejected second position can be removed from the KV cache by
+        // truncation. DeltaNet instead needs its state from the first position.
+        if verify && t == 1 && block.op is .Delta { .. } {
+            undo.push(Cache { history: cache.history.clone(), state: cache.state.clone() })
+        }
+        let y = match block.op {
+            .SwiGLU => {
+                let half = row.len()/2
+                for j in 0..half { context[t*half+j] = silu(row[j]) * row[j+half] }
+                continue
+            },
+            .Full { q_norm, k_norm } => full_attention(cfg.full, cfg.epsilon, mut cache, mut row, q_norm, k_norm, rot[t], block.indexer),
+            .Delta { conv, decay, bias, norm } => delta_attention(cfg.delta, cfg.epsilon, mut cache, mut row, conv, decay, bias, norm),
+        }
+        for j in 0..block.out.cols { context[t*block.out.cols+j] = y[j] }
+    }
+    cpu_project(threads, block.out, context)
+}

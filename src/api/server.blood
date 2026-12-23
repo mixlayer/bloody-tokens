@@ -1,0 +1,103 @@
+namespace bloody_tokens
+
+@derive(std.Json)
+priv struct Problem {
+    message: str,
+    r#type: str,
+    param: Option<str>,
+    code: str,
+}
+
+@derive(std.Json)
+priv struct ErrorBody { error: Problem }
+
+priv fn problem(status: u16, message: str, param: str, code: str) -> http.Outcome {
+    let error = Problem {
+        message: message.clone(), code: code.clone(),
+        param: if param.is_empty() { .None } else { .Some(param.clone()) },
+        r#type: if status >= 500 { "server_error" } else { "invalid_request_error" },
+    }
+    .Reply(http.Response.json(status, ErrorBody { error }))
+}
+
+priv layer Api(handle: http.ServerHandle, args: Cli, cfg: Decoder, network: std.sync.Mutex<Network>, tok: Tokenizer): http.Exchange needs { Backend, std.sys.Clock } {
+    let active: std.sync.Mutex<Map<u64, Job>> = std.sync.Mutex.new(Map.new<u64, Job>())
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/health", 1)?
+        b.add(.Get, "/v1/models", 2)?
+        b.add(.Post, "/v1/responses", 3)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id == 1 {
+            return .Reply(http.Response.ok("{\"status\":\"ok\",\"device\":\"${args.device}\",\"model\":${std.json.encode(cfg.id)}}").with_content_type("application/json"))
+        }
+        if meta.route_id == 2 {
+            let json = "{\"object\":\"list\",\"data\":[{\"id\":${std.json.encode(cfg.id)},\"object\":\"model\",\"owned_by\":\"Qwen\",\"created\":0}]}"
+            return .Reply(http.Response.ok(json).with_content_type("application/json"))
+        }
+        if meta.route_id != 3 { return problem(meta.match_status, "Unknown endpoint or method.", "", "invalid_request") }
+        let (opts, turns) = try { parse_request(cfg.id, req.body_bytes())? } catch {
+            Invalid { param, message } => {
+                if param == "model" { return problem(404, message, param, "model_not_found") }
+                return problem(400, message, param, "invalid_request")
+            },
+        }
+        if Backend.failed() { return problem(503, "Inference device unavailable.", "", "server_error") }
+        let key = meta.conn_id.raw()
+        let ns = std.sys.Clock.wall().ns
+        let busy = std.sync.Mutex.with<Map<u64, Job>, bool>(active) { mut jobs => jobs.len() >= args.parallel.to_u64() }
+        if busy { return problem(503, "All inference slots are busy.", "", "server_overloaded") }
+        let ids = prompt_tokens(tok, cfg.arch, turns)
+        if !fit_context(mut opts, ids.len(), args.context.to_u64()) {
+            return problem(400, "Input and requested output exceed the context window.", "input", "context_length_exceeded")
+        }
+        let arrival = std.sys.Clock.now()
+        let added = std.sync.Mutex.with<Map<u64, Job>, bool>(active) { mut jobs =>
+            let slots = Vec.filled<bool>(args.parallel.to_u64(), false)
+            for job in jobs.values_view() { slots[job.cache.slot] = true }
+            let slot: u64 = 0
+            while slot < slots.len() && slots[slot] { slot += 1 }
+            if slot == slots.len() { return false }
+            let job = new_job(args, cfg, opts, ids.clone(), slot, ns)
+            if args.parallel > 1 && args.device == "gpu" { job.collect_until = arrival+2000000 }
+            jobs.insert(key, move job)
+            true
+        }
+        if !added { return problem(503, "All inference slots are busy.", "", "server_overloaded") }
+        let head = if opts.format == .Events { http.ResponseHead.sse() } else {
+            http.ResponseHead.ok().with_content_type("application/json") ?? http.ResponseHead.ok()
+        }
+        .Pull { head, flight: http.FlightId.new(key) }
+    }
+
+    fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        let key = flight.raw()
+        let step = std.sync.Mutex.with<Map<u64, Job>, http.PullStep>(active) { mut jobs =>
+            std.sync.Mutex.with<Network, http.PullStep>(network) { mut net =>
+                schedule(net, tok, mut jobs, key, std.sys.Clock.now(), mut out)
+            }
+        }
+        // Yield to socket writes, disconnects and new requests between inference steps.
+        if step == .Wait { handle.wake() }
+        step
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        std.sync.Mutex.with<Map<u64, Job>, ()>(active) { mut jobs =>
+            let _ = jobs.remove(meta.conn_id.raw())
+        }
+    }
+}
+
+priv fn serve(args: Cli, port: u16, cfg: Decoder, network: std.sync.Mutex<Network>, tok: Tokenizer) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Signals, Backend } fails { std.sys.IoError, http.RouteConflict } {
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer { signals.close() ?? () }
+    let (server, handle) = http.BoundServer.bind(http.ServerConfig { port, max_conns: 128 })?
+    defer handle.release()
+    std.sys.Stdio.eprintln("Listening on http://127.0.0.1:${handle.port()}/v1")
+    provide { Api(handle, args, cfg, network, tok), http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+        server.run_on_signals(signals)?
+    }
+}

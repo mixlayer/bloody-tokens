@@ -1,0 +1,291 @@
+namespace bloody_tokens
+
+priv fn pack(lo: u64, hi: u64) -> u64 { lo | (hi << 32) }
+
+priv fn vk_ok(result: i32, op: str) fails { ModelError } {
+    if result != 0 { fail bad_model("$op failed with Vulkan result $result") }
+}
+
+@derive(Copy)
+priv struct Allocation { handle: u64 = 0, memory: u64 = 0, ptr: u64 = 0 }
+
+priv struct Device {
+    tiles: bool = false,
+    compact: bool = true,
+    grouped: bool = false,
+    failed: bool = false,
+    context: u64 = 0,
+    max_range: u64 = 0,
+    input_bytes: u64 = 0,
+    output_bytes: u64 = 0,
+    param_bytes: u64 = 0,
+    params: Allocation = Allocation {},
+    slots: u64 = 0,
+    instance: u64 = 0,
+    device: u64 = 0,
+    queue: u64 = 0,
+    fence: u64 = 0,
+    scratch: u64 = 0,
+    memory: Vec<u32> = [],
+    buffers: Vec<Allocation> = [],
+    input: Allocation = Allocation {},
+    output: Allocation = Allocation {},
+    layout: u64 = 0,
+    pipeline_layout: u64 = 0,
+    descriptors: u64 = 0,
+    commands: u64 = 0,
+    pipelines: Map<str, u64> = Map.new<str, u64>(),
+}
+
+priv fn free_buffer(d: u64, b: Allocation) needs { Vk } {
+    if b.ptr != 0 { Vk.unmap(d, b.memory) }
+    Vk.drop_buffer(d, b.handle, 0)
+    Vk.free_memory(d, b.memory, 0)
+}
+
+priv fn close_gpu(g: Device) needs { Vk } {
+    let d = g.device
+    if d != 0 {
+        Vk.drop_fence(d, g.fence, 0)
+        Vk.drop_commands(d, g.commands, 0)
+        Vk.drop_descriptors(d, g.descriptors, 0)
+        for p in g.pipelines.values_view() { Vk.drop_pipeline(d, p, 0) }
+        Vk.drop_pipeline_layout(d, g.pipeline_layout, 0)
+        Vk.drop_layout(d, g.layout, 0)
+        for b in g.buffers { free_buffer(d, b) }
+        Vk.drop_device(d, 0)
+    }
+    if g.instance != 0 { Vk.drop_instance(g.instance, 0) }
+    Vk.release(g.scratch)
+}
+
+// Nested creation records live through one synchronous Vulkan call.
+priv fn record(addr: u64, words: [u64]) -> u64 needs { std.Unsafe } {
+    let ptr = std.ffi.MutPtr.from_raw<u64>(addr)
+    for i in 0..words.len() { ptr.write_at(i, words[i]) }
+    addr
+}
+
+// Prefer device-local, coherent mapped storage for static weights. On a
+// discrete card without enough BAR space, upload to unmapped VRAM instead.
+// IO buffers always require coherent host access, preferably cached.
+priv fn allocate_buffer(g: Device, size: u64, usage: u64, priorities: [u32]) -> Allocation
+    needs { Vk } fails { ModelError } {
+    let d = g.device
+    let b = Allocation {}
+    vk_ok(Vk.buffer(d, [12, 0, 0, size, usage, 0, 0], 0, mut b.handle), "CreateBuffer")?
+    errdefer Vk.drop_buffer(d, b.handle, 0)
+    let req = Vec.filled<u64>(3, 0)
+    Vk.requirements(d, b.handle, mut req.view_of_mut())
+    let available = req[2]
+    for required in priorities {
+        for i in 0..g.memory[0].to_u64() {
+            let flags = g.memory[1 + i*2]
+            let bit = 1u64 << i
+            if (available & bit) == 0 || (flags & required) != required { continue }
+            available -= bit
+            let memory: u64 = 0
+            if Vk.allocate(d, [5, 0, req[0], i], 0, mut memory) != 0 { continue }
+            let ptr: u64 = 0
+            if (flags & 6) == 6 && Vk.map(d, memory, 0, size, 0, mut ptr) != 0 {
+                Vk.free_memory(d, memory, 0)
+                continue
+            }
+            if Vk.bind(d, b.handle, memory, 0) != 0 {
+                if ptr != 0 { Vk.unmap(d, memory) }
+                Vk.free_memory(d, memory, 0)
+                continue
+            }
+            b.memory = memory
+            b.ptr = ptr
+            return b
+        }
+    }
+    fail bad_model("Cannot allocate a compatible Vulkan buffer of $size bytes")
+}
+
+priv fn upload_weights(g: Device, w: Allocation, bytes: [u8]) needs { Vk, std.Unsafe } fails { ModelError } {
+    if w.ptr != 0 {
+        let _ = Vk.upload(w.ptr, bytes, bytes.len())
+        return
+    }
+    let staging = allocate_buffer(g, bytes.len(), 1, [14, 6])?
+    defer free_buffer(g.device, staging)
+    let _ = Vk.upload(staging.ptr, bytes, bytes.len())
+    let cmd: u64 = 0
+    vk_ok(Vk.command(g.device, [40, 0, g.commands, pack(0,1)], mut cmd), "AllocateCommandBuffers")?
+    defer Vk.free_command(g.device, g.commands, 1, [cmd])
+    vk_ok(Vk.begin(cmd, [42, 0, 1, 0]), "BeginCommandBuffer")?
+    Vk.copy(cmd, staging.handle, w.handle, 1, [0, 0, bytes.len()])
+    // Transfer writes must be visible to every later compute dispatch.
+    Vk.barrier(cmd, 0x1000, 0x800, 0, 1, [46, 0, pack(0x1000, 0x20)], 0, 0, 0, 0)
+    vk_ok(Vk.end(cmd), "EndCommandBuffer")?
+    let cmds = record(g.scratch, [cmd])
+    vk_ok(Vk.submit(g.queue, 1, [4, 0, 0, 0, 0, 1, cmds, 0, 0], g.fence), "QueueSubmit")?
+    vk_ok(Vk.wait(g.device, 1, [g.fence], 1, std.u64.MAX), "WaitForFences")?
+    vk_ok(Vk.reset(g.device, 1, [g.fence]), "ResetFences")?
+}
+
+priv fn gpu_pipeline(g: Device, code: [u32]) -> u64 needs { Vk, std.Unsafe } fails { ModelError } {
+    let memory = Vk.alloc(code.len() * 4)
+    if memory == 0 { fail bad_model("Cannot allocate shader module") }
+    defer Vk.release(memory)
+    let ptr = std.ffi.MutPtr.from_raw<u32>(memory)
+    for i in 0..code.len() { ptr.write_at(i, code[i]) }
+    let shader: u64 = 0
+    let pipeline: u64 = 0
+    vk_ok(Vk.shader(g.device, [16, 0, 0, code.len() * 4, memory], 0, mut shader), "CreateShaderModule")?
+    defer Vk.drop_shader(g.device, shader, 0)
+    let name = c"main"
+    vk_ok(Vk.pipeline(g.device, 0, 1, [29, 0, 0, 18, 0, pack(0, 32), shader, name.as_ptr(), 0,
+        g.pipeline_layout, 0, 0], 0, mut pipeline), "CreateComputePipelines")?
+    pipeline
+}
+
+priv fn open_gpu(mut g: Device, cfg: Decoder, context: u64, slots: u64) needs { Vk, VkExtension, std.Unsafe } fails { ModelError } {
+    validate_gpu(cfg)?
+    g.scratch = Vk.alloc(65536)
+    if g.scratch == 0 { fail bad_model("Cannot allocate Vulkan scratch space") }
+    let p = g.scratch
+    let app = record(p, [0, 0, 0, 0, 0, pack(0, 0x401000)])
+    vk_ok(Vk.instance([1, 0, 0, app, 0, 0, 0, 0], 0, mut g.instance), "CreateInstance")?
+    let count: u32 = 32
+    let devices = Vec.filled<u64>(32, 0)
+    vk_ok(Vk.devices(g.instance, mut count, mut devices.view_of_mut()), "EnumeratePhysicalDevices")?
+    let info = Vec.filled<u32>(512, 0)
+    let physical: u64 = 0
+    for i in 0..count.to_u64() {
+        // VkPhysicalDeviceProperties2 chains VkPhysicalDeviceSubgroupProperties.
+        // Our kernel assumes 32 lanes, compute-stage subgroup arithmetic,
+        // and a storage buffer large enough for the shared embedding matrix.
+        let subgroup = record(p, [1000094000, 0, 0, 0])
+        info[0] = 1000059001
+        info[2] = (subgroup & 0xffffffff).to_u32()
+        info[3] = (subgroup >> 32).to_u32()
+        Vk.properties(devices[i], mut info.view_of_mut())
+        if info[6] != 0x10de || info[4] < 0x401000 || info[85].to_u64() < cfg.vocab*cfg.hidden*2 { continue }
+        let caps = std.ffi.MutPtr.from_raw<u32>(subgroup)
+        if caps.read_at(4) == 32 && (caps.read_at(5) & 32) != 0 && (caps.read_at(6) & 4) != 0 {
+            g.max_range = info[85].to_u64()
+            physical = devices[i]
+            break
+        }
+    }
+    if physical == 0 { fail bad_model("No suitable NVIDIA Vulkan 1.1 device with 32-lane subgroup arithmetic and sufficient storage range") }
+    count = 64
+    Vk.families(physical, mut count, mut info.view_of_mut())
+    let family: u64 = 0
+    while family < count.to_u64() && (info[6*family] & 2) == 0 { family += 1 }
+    if family == count.to_u64() { fail bad_model("No Vulkan compute queue") }
+    create_compute_device(mut g, physical, family)?
+    let d = g.device
+    vk_ok(Vk.fence(d, [8, 0, 0], 0, mut g.fence), "CreateFence")?
+    Vk.queue(d, family.to_u32(), 0, mut g.queue)
+    g.memory = Vec.filled<u32>(256, 0)
+    Vk.memory(physical, mut g.memory.view_of_mut())
+    let bindings = record(p, [pack(0,7), pack(1,32), 0, pack(1,7), pack(1,32), 0, pack(2,7), pack(1,32), 0, pack(3,7), pack(1,32), 0])
+    vk_ok(Vk.layout(d, [32, 0, pack(0,4), bindings], 0, mut g.layout), "CreateDescriptorSetLayout")?
+    vk_ok(Vk.pipeline_layout(d, [30, 0, pack(0,1), record(p, [g.layout]), 0, 0], 0, mut g.pipeline_layout), "CreatePipelineLayout")?
+    let extra = if cfg.experts.count > 0 { 7*cfg.layers.len()+5 } else { 0 }
+    let capacity = (cfg.layers.len()+1)*(slots+5) + 5 + extra
+    vk_ok(Vk.descriptors(d, [33, 0, pack(0,capacity), 1, record(p, [pack(7,4*capacity)])], 0, mut g.descriptors), "CreateDescriptorPool")?
+    vk_ok(Vk.commands(d, [39, 0, pack(0,family)], 0, mut g.commands), "CreateCommandPool")?
+    g.compact = g.compact && cfg.predictor
+    g.context = context
+    g.slots = slots
+    if cfg.layers.contains(.Delta) && delta_rows(cfg.delta)%16 != 0 { g.tiles = false }
+    let kv = kv_offset(cfg.hidden, cfg.full) + context*cache_width(cfg.full)*slots
+    let cache = if cfg.layers.contains(.Delta) {
+        let delta = delta_layout(cfg.hidden, cfg.delta)
+        delta.history + (delta.size-delta.history)*slots
+    } else { 0 }
+    g.grouped = slots > 1 && std.num.max(kv, cache)*4 <= g.max_range
+    let widest = std.num.max(cfg.intermediate, std.num.max(cfg.hidden*2, std.num.max(full_width(cfg.full), delta_width(cfg.delta))))
+    let work = std.num.max(full_scratch(cfg.full), std.num.max(GPU_BATCH*delta_rows(cfg.delta), 2*GPU_BATCH*cfg.intermediate))
+    g.input_bytes = 4*std.num.max(GPU_BATCH*widest*3/2, 4*sampling_scratch(cfg.vocab))
+    g.output_bytes = 4*std.num.max(std.num.max(GPU_BATCH*cfg.hidden, work), 8*cfg.vocab)
+    g.param_bytes = 4*(RESIDUAL + GPU_BATCH*cfg.hidden)
+    if cfg.experts.count != 0 {
+        let routes = cfg.experts.active+1
+        let w = mixer_width(cfg)
+        g.param_bytes = 4*sparse_words(cfg)
+        g.input_bytes = std.num.max(g.input_bytes, 4*GPU_BATCH*std.num.max(w*3/2, routes*cfg.intermediate))
+        g.input_bytes = std.num.max(g.input_bytes, 4*GPU_BATCH*(context/cfg.full.index.ratio))
+        let rows = expert_tiles(cfg, GPU_BATCH)*16
+        let out = std.num.max(2*rows*cfg.intermediate, rows*cfg.hidden+GPU_BATCH*cfg.hidden)
+        let packed = std.num.max(rows*cfg.intermediate/2, (GPU_BATCH+rows/2)*cfg.hidden)
+        g.input_bytes = std.num.max(g.input_bytes, 4*packed)
+        g.output_bytes = std.num.max(g.output_bytes, 4*std.num.max(GPU_BATCH*(w+cfg.hidden), out))
+    }
+    if std.num.max(g.input_bytes, std.num.max(g.output_bytes, g.param_bytes)) > g.max_range {
+        fail bad_model("Vulkan scratch storage exceeds the device range")
+    }
+    g.input = allocate_buffer(g, g.input_bytes, 32, [15, 7, 14, 6])?
+    g.buffers.push(g.input)
+    g.output = allocate_buffer(g, g.output_bytes, 32, [15, 7, 14, 6])?
+    g.buffers.push(g.output)
+    g.params = allocate_buffer(g, g.param_bytes, 32, [15, 7, 14, 6])?
+    g.buffers.push(g.params)
+    configure_kernels(mut g, cfg)?
+}
+
+// All dispatches share three scratch bindings. Binding zero selects either
+// a matrix or a block's persistent cache. Descriptor sets never change
+// after loading, including when a different request occupies the same slot.
+priv fn bind_storage(mut g: Device, size: u64, data: [u8]) -> u64 needs { Vk, std.Unsafe } fails { ModelError } {
+    if size > g.max_range || data.len() > size { fail bad_model("Vulkan storage range exceeded ($size bytes)") }
+    let w = allocate_buffer(g, size, 34, [7, 1, 6])?
+    g.buffers.push(w)
+    if !data.is_empty() { upload_weights(g, w, data)? }
+    let set: u64 = 0
+    let p = g.scratch
+    vk_ok(Vk.set(g.device, [34, 0, g.descriptors, 1, record(p, [g.layout])], mut set), "AllocateDescriptorSets")?
+    let buffers = record(p, [w.handle, 0, size, g.input.handle, 0, g.input_bytes, g.output.handle, 0, g.output_bytes,
+        g.params.handle, 0, g.param_bytes])
+    Vk.update(g.device, 1, [35, 0, set, 0, pack(4, 7), 0, buffers, 0], 0, 0)
+    set
+}
+
+priv fn install(mut g: Device, name: str, code: [u32]) needs { Vk, std.Unsafe } fails { ModelError } {
+    let pipeline = gpu_pipeline(g, code)?
+    g.pipelines.insert(name.clone(), pipeline)
+}
+
+priv fn begin_commands(g: Device) -> u64 needs { Vk } fails { ModelError } {
+    let cmd: u64 = 0
+    vk_ok(Vk.command(g.device, [40, 0, g.commands, pack(0,1)], mut cmd), "AllocateCommandBuffers")?
+    vk_ok(Vk.begin(cmd, [42, 0, 0, 0]), "BeginCommandBuffer")?
+    cmd
+}
+
+priv fn dispatch(g: Device, cmd: u64, name: str, set: u64, x: u64, y: u64) needs { Vk } fails { ModelError } {
+    let .Some(kernel) = g.pipelines.lookup_str(name) else { fail bad_model("Missing GPU kernel $name") }
+    if x == 0 || x > 65535 || y == 0 || y > 65535 { fail bad_model("Dispatch size unsupported for $name ($x by $y groups)") }
+    // This also orders reads of cache entries produced by an earlier submission.
+    Vk.barrier(cmd, 0x800, 0x800, 0, 1, [46, 0, pack(0x40, 0x60)], 0, 0, 0, 0)
+    Vk.bind_pipeline(cmd, 1, kernel)
+    Vk.bind_set(cmd, 1, g.pipeline_layout, 0, 1, [set], 0, 0)
+    Vk.dispatch(cmd, x.to_u32(), y.to_u32(), 1)
+}
+
+priv fn end_commands(cmd: u64) -> u64 needs { Vk } fails { ModelError } {
+    Vk.barrier(cmd, 0x800, 0x4000, 0, 1, [46, 0, pack(0x40, 0x2000)], 0, 0, 0, 0)
+    vk_ok(Vk.end(cmd), "EndCommandBuffer")?
+    cmd
+}
+
+@overflow(wrap)
+priv fn upload_vector(buffer: Allocation, x: [f32]) needs { std.Unsafe } {
+    let input = std.ffi.MutPtr.from_raw<simd<f32, 4>>(buffer.ptr)
+    for i in 0..x.len() / 4 { input.write_at(i, std.simd.f32x4.load_slice(x, 4*i)) }
+}
+
+priv fn submit(g: Device, cmd: u64) -> bool needs { Vk, std.Unsafe } {
+    let cmds = record(g.scratch, [cmd])
+    if Vk.submit(g.queue, 1, [4, 0, 0, 0, 0, 1, cmds, 0, 0], g.fence) != 0 { return false }
+    // Poll first to avoid a kernel sleep for these short dispatches. The
+    // final fence wait establishes the host memory dependency.
+    let status = Vk.status(g.device, g.fence)
+    while status == 1 { status = Vk.status(g.device, g.fence) }
+    status == 0 && Vk.wait(g.device, 1, [g.fence], 1, std.u64.MAX) == 0 && Vk.reset(g.device, 1, [g.fence]) == 0
+}

@@ -1,0 +1,124 @@
+namespace bloody_tokens
+
+// Long prompts reuse the same expert many times. Bucket the routed jobs
+// on the GPU and round each nonempty bucket up to a 16-row matrix tile.
+// One token visits an expert at most once, so each bucket fits GPU_BATCH.
+priv fn expert_tiles(c: Decoder, n: u64) -> u64 {
+    (n*(c.experts.active+1)+15)/16 + c.experts.count+1
+}
+
+@derive(Copy)
+priv struct ExpertLayout { counts: u64, jobs: u64, rows: u64, tiles: u64, total: u64 }
+
+priv fn expert_layout(c: Decoder) -> ExpertLayout {
+    let counts = route_base(c)+GPU_BATCH*(c.experts.active+1)*2
+    let jobs = counts+c.experts.count+1
+    let rows = jobs+(c.experts.count+1)*GPU_BATCH
+    let tiles = rows+(c.experts.active+1)*GPU_BATCH
+    ExpertLayout { counts, jobs, rows, tiles, total: tiles+expert_tiles(c, GPU_BATCH) }
+}
+
+priv fn bucket_shader(c: Decoder) -> Vec<u32> {
+    let s = compute_shader()
+    let b = expert_layout(c)
+    let total = s.times(s.param(2), s.u(c.experts.active+1))
+    let base = s.index(s.x, GPU_BATCH, s.u(b.jobs))
+    let used = s.local(3, s.u(0))
+    let lp = s.begin_loop(s.u(0), total)
+    let job = s.plus(lp.index, s.lane)
+    let valid = s.lt(job, total)
+    let expert = s.uint_at(s.index(s.pick(valid, job, s.u(0)), 2, s.u(route_base(c))))
+    let take = s.pick(valid, s.pick(s.eq(expert, s.x), s.u(1), s.u(0)), s.u(0))
+    let offset = s.value(349, 3, [SCOPE_SUBGROUP, 2, take])
+    let index = s.plus(s.getu(used), offset)
+    let keep = s.when(s.eq(take, s.u(1)))
+    s.save_uint(s.plus(base, index), job)
+    s.join(keep)
+    s.put(used, s.plus(s.getu(used), s.count(take)))
+    s.end_loop(lp, 32)
+    let first = s.leader()
+    s.save_uint(s.offset(s.x, b.counts), s.getu(used))
+    s.join(first)
+    finish_shader(mut s)
+}
+
+// Build both directions of the permutation. The tile table identifies
+// its weight bank. The inverse map restores router order during reduction.
+priv fn tile_map_shader(c: Decoder) -> Vec<u32> {
+    let s = compute_shader()
+    let b = expert_layout(c)
+    let count = s.uint_at(s.offset(s.x, b.counts))
+    let tiles = s.quot(s.offset(count, 15), s.u(16))
+    let subtotal = s.local(3, s.u(0))
+    let scan = s.begin_loop(s.lane, s.x)
+    let n = s.uint_at(s.offset(scan.index, b.counts))
+    s.put(subtotal, s.plus(s.getu(subtotal), s.quot(s.offset(n, 15), s.u(16))))
+    s.end_loop(scan, 32)
+    let base = s.count(s.getu(subtotal))
+    let final = s.when(s.eq(s.x, s.u(c.experts.count)))
+    let first = s.leader()
+    s.save_uint(s.u(b.total), s.plus(base, tiles))
+    s.join(first)
+    s.join(final)
+    let t = s.begin_loop(s.lane, tiles)
+    s.save_uint(s.offset(s.plus(base, t.index), b.tiles), s.x)
+    s.end_loop(t, 32)
+    let jobs = s.index(s.x, GPU_BATCH, s.u(b.jobs))
+    let row = s.times(base, s.u(16))
+    let lp = s.begin_loop(s.lane, count)
+    let job = s.uint_at(s.plus(jobs, lp.index))
+    s.save_uint(s.offset(job, b.rows), s.plus(row, lp.index))
+    s.end_loop(lp, 32)
+    finish_shader(mut s)
+}
+
+priv fn expert_pack_shader(c: Decoder, down: bool) -> Vec<u32> {
+    let s = compute_shader()
+    let b = expert_layout(c)
+    let w = if down { c.intermediate } else { c.hidden }
+    let col = s.index(s.x, 32, s.lane)
+    let token = s.quot(s.y, s.u(c.experts.active+1))
+    let live = if down { s.when(s.lt(s.quot(s.y, s.u(16)), s.param(b.total))) } else {
+        let expert = s.uint_at(s.index(s.y, 2, s.u(route_base(c))))
+        s.when(s.lt(expert, s.u(c.experts.count+1)))
+    }
+    let row = if down { s.y } else { s.uint_at(s.offset(s.y, b.rows)) }
+    let base = if down { s.u(0) } else { s.u(GPU_BATCH*c.hidden) }
+    let tile = s.index(s.quot(row, s.u(16)), w*8, base)
+    let at = s.index(s.quot(col, s.u(8)), 128, tile)
+    let dest = s.plus(at, s.index(s.rem(row, s.u(16)), 8, s.rem(col, s.u(8))))
+    let pair: Vec<u32> = []
+    for j in 0..2 {
+        let channel = s.index(col, 2, s.u(j))
+        let v = if down {
+            let gate = s.index(s.y, 2*w, channel)
+            s.mul(s.silu(s.read(OUTPUT, gate)), s.read(OUTPUT, s.offset(gate, w)))
+        } else { s.read(INPUT, s.index(token, w, channel)) }
+        pair.push(round_bf16(mut s, v))
+    }
+    s.write(INPUT, dest, packed_pair(mut s, pair[0], pair[1]))
+    s.join(live)
+    finish_shader(mut s)
+}
+
+priv const EXPERT_COLS: u64 = 64
+
+priv fn expert_gemm_shader(c: Decoder, down: bool) -> Vec<u32> {
+    let s = shader_base(true)
+    let b = expert_layout(c)
+    let w = if down { c.intermediate } else { c.hidden }
+    let rows = if down { c.hidden } else { 2*c.intermediate }
+    let live = s.when(s.lt(s.y, s.param(b.total)))
+    let bank = s.uint_at(s.offset(s.y, b.tiles))
+    let col = s.times(s.x, s.u(EXPERT_COLS))
+    let weights = s.times(s.index(bank, rows, col), s.u(w/2))
+    let input = s.index(s.y, w*8, s.u(if down { 0 } else { GPU_BATCH*c.hidden }))
+    let result = matrix_tiles(mut s, w, 16, EXPERT_COLS, input, weights, true)
+    let base = s.index(s.y, 16*rows, s.offset(col, if down { GPU_BATCH*c.hidden } else { 0 }))
+    for j in 0..result.len() {
+        let dst = s.value(65, 8, [OUTPUT, 23, s.offset(base, j*16)])
+        s.emit(4458, [dst, s.value(61, 33, [result[j]]), 23, s.u(rows)])
+    }
+    s.join(live)
+    finish_shader(mut s)
+}

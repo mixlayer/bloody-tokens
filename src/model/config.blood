@@ -1,0 +1,99 @@
+namespace bloody_tokens
+
+@derive(Show)
+priv struct ModelError { message: str }
+
+priv fn bad_model(message: str) -> ModelError { ModelError { message: message.clone() } }
+
+priv fn read_model_file(path: str) -> str needs { std.sys.Fs } fails { ModelError } {
+    let data: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(text) = data else { fail bad_model("Cannot read $path") }
+    text
+}
+
+priv fn field(v: std.json.Value, name: str) -> std.json.Value {
+    v.get(name) ?? std.json.Value.Null
+}
+
+// A decoder is assembled from layer descriptions. Nothing in the execution
+// loop infers an operation from the layer number or the checkpoint's name.
+@derive(Copy, Eq)
+priv enum Architecture { Qwen3, Qwen35, Qwen4Moe }
+@derive(Copy, Eq)
+priv enum LayerKind { Full, Delta }
+
+priv struct FullSpec {
+    heads: u64, kv_heads: u64, dim: u64,
+    rotary: u64, theta: f32, gated: bool,
+    index: IndexSpec = IndexSpec {},
+}
+
+priv fn full_width(s: FullSpec) -> u64 { s.heads * s.dim }
+priv fn full_kv(s: FullSpec) -> u64 { s.kv_heads * s.dim }
+priv fn full_stride(s: FullSpec) -> u64 { if s.gated { 2*s.dim } else { s.dim } }
+priv fn full_rows(s: FullSpec) -> u64 { full_stride(s) * s.heads + 2*full_kv(s) + (s.index.heads+1)*s.index.dim }
+
+@derive(Copy)
+priv struct DeltaSpec {
+    keys: u64 = 0, values: u64 = 0, key_dim: u64 = 0, value_dim: u64 = 0, taps: u64 = 0,
+    sigmoid_gate: bool = false,
+}
+
+priv fn delta_key(s: DeltaSpec) -> u64 { s.keys * s.key_dim }
+priv fn delta_width(s: DeltaSpec) -> u64 { s.values * s.value_dim }
+priv fn delta_channels(s: DeltaSpec) -> u64 { 2*delta_key(s) + delta_width(s) }
+priv fn delta_rows(s: DeltaSpec) -> u64 { delta_channels(s) + delta_width(s) + 2*s.values }
+priv fn delta_history(s: DeltaSpec) -> u64 { delta_channels(s) * (s.taps - 1) }
+priv fn delta_memory(s: DeltaSpec) -> u64 { delta_width(s) * s.key_dim }
+
+priv struct Decoder {
+    arch: Architecture,
+    tensor_prefix: str,
+    id: str,
+    hidden: u64,
+    intermediate: u64,
+    vocab: u64,
+    max_positions: u64,
+    eos: u64,
+    epsilon: f32,
+    tied: bool,
+    predictor: bool,
+    norm_offset: f32,
+    layers: Vec<LayerKind>,
+    full: FullSpec,
+    delta: DeltaSpec,
+    experts: ExpertSpec = ExpertSpec {},
+    lexical: LexicalSpec = LexicalSpec {},
+}
+
+priv fn dimension(v: std.json.Value, name: str) -> u64 fails { ModelError } {
+    let n = field(v, name).as_u64() ?? 0
+    if n == 0 || n > 1048576 { fail bad_model("Missing or invalid $name in config.json") }
+    n
+}
+
+priv fn decoder_config(json: str, id: str) -> Decoder fails { ModelError } {
+    let .Ok(root) = (try std.json.Value.parse(json)) else { fail bad_model("Invalid config.json") }
+    let kind = field(root, "model_type").as_str() ?? ""
+    match kind {
+        "qwen3" => qwen_config(root, root, id, .Qwen3)?,
+        "qwen3_5" => qwen_config(root, field(root, "text_config"), id, .Qwen35)?,
+        "qwen3_5_text" => qwen_config(root, root, id, .Qwen35)?,
+        "qwen4_moe" => qwen_config(root, field(root, "text_config"), id, .Qwen4Moe)?,
+        "qwen4_moe_text" => qwen_config(root, root, id, .Qwen4Moe)?,
+        _ => fail bad_model("Unsupported model_type '$kind' in config.json"),
+    }
+}
+
+priv fn checkpoint_config(dir: str) -> Decoder needs { std.sys.Fs } fails { ModelError } {
+    let leaf = std.path.file_name(dir) ?? "local"
+    let id = if leaf.starts_with("Qwen") { "Qwen/$leaf" } else { leaf }
+    decoder_config(read_model_file("$dir/config.json")?, id)?
+}
+
+priv fn render_prompt(arch: Architecture, turns: [Turn]) -> str {
+    match arch {
+        .Qwen4Moe => qwen4_prompt(turns),
+        .Qwen3 | .Qwen35 => qwen_prompt(arch, turns),
+    }
+}

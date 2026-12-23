@@ -1,0 +1,89 @@
+namespace bloody_tokens
+
+@derive(cli.Command)
+@cli.Command(about: "Chat with a local model in the terminal or start the Responses API with --serve PORT.")
+priv struct Cli {
+    @cli.Command(alias: "port", value_name: "PORT", help: "Serve the Responses API on loopback (0 picks a free port)") serve: Option<u16>,
+    @cli.Command(default: "gpu", help: "gpu (NVIDIA Vulkan) or cpu") device: str,
+    @cli.Command(default: "models/Qwen3.5-4B", help: "Official checkpoint directory") model: str,
+    @cli.Command(default: "", help: "Override the API model ID") model_id: str,
+    @cli.Command(default: "8192", help: "Context tokens including history and reply") context: u32,
+    @cli.Command(default: "1", help: "Maximum simultaneous HTTP requests") parallel: u32,
+    @cli.Command(help: "Keep the original vocabulary projection for GPU draft proposals") full_draft_head: bool,
+    @cli.Command(default: "3", help: "GPU draft steps per single request (1 or 3)") mtp_steps: u32,
+    @cli.Command(help: "Disable verified multi-token prediction") no_mtp: bool,
+    @cli.Command(default: "20", help: "CPU inference threads") threads: u32,
+}
+
+priv fn run(args: Cli, cfg: Decoder) -> u8 needs { std.sys.Host, Backend } {
+    defer Backend.close()
+    try {
+        if args.serve.is_none() && std.sys.Stdio.is_tty(0) {
+            std.sys.Stdio.eprintln("Loading ${cfg.id} on ${args.device}…")
+        }
+        let tok = tokenizer(args.model, cfg)?
+        let net = network(args.model, cfg)?
+        if args.serve is .Some(port) {
+            std.sys.Stdio.eprintln("${cfg.id} on ${args.device} with ${args.context} tokens per request")
+            let model = std.sync.Mutex.new<Network>(move net)
+            defer close_network(std.sync.Mutex.into_inner<Network>(move model))
+            serve(args, port, cfg, model, tok)?
+        } else {
+            defer close_network(move net)
+            chat(args, net, tok)?
+        }
+        0
+    } catch {
+        ModelError { message } => { std.sys.Stdio.eprintln(message); 1 },
+        std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("I/O error $kind"); 1 },
+        std.io.TooLong { max } => { std.sys.Stdio.eprintln("Chat input exceeds $max bytes per line."); 1 },
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("Expected UTF-8 chat input."); 1 },
+        err => { std.sys.Stdio.eprintln("Route setup failed $err"); 1 },
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = try { cli.try_parse_env_as<Cli>("bloody-tokens", "")? } catch { usage => return cli.report(usage) }
+    let threads = args.threads
+    if args.context < 512 || args.context > 262144 || threads == 0 || threads > 512 || args.parallel == 0 || args.parallel > 32 {
+        std.sys.Stdio.eprintln("Expected --context 512..262144, --threads 1..512 and --parallel 1..32")
+        return 2
+    }
+    if args.mtp_steps != 1 && args.mtp_steps != 3 {
+        std.sys.Stdio.eprintln("--mtp-steps must be 1 or 3")
+        return 2
+    }
+    if args.device != "cpu" && args.device != "gpu" {
+        std.sys.Stdio.eprintln("--device must be cpu or gpu")
+        return 2
+    }
+    let cfg = try { checkpoint_config(args.model)? } catch {
+        ModelError { message } => { std.sys.Stdio.eprintln(message); return 1 },
+    }
+    if !args.model_id.is_empty() { cfg.id = args.model_id.clone() }
+    if args.no_mtp { cfg.predictor = false }
+    if args.context.to_u64() > cfg.max_positions {
+        std.sys.Stdio.eprintln("--context exceeds max_position_embeddings (${cfg.max_positions})")
+        return 2
+    }
+    if args.device == "cpu" {
+        provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            provide { Cpu(threads.to_u64()) } { run(args, cfg) }
+        }
+    } else {
+        provide { std.Unsafe } {
+            provide { Vk, VkExtension } {
+                let gpu = Device { compact: !args.full_draft_head }
+                let slots = if args.serve.is_some() { args.parallel.to_u64() } else { 1 }
+                try { open_gpu(mut gpu, cfg, args.context.to_u64(), slots)? } catch {
+                    ModelError { message } => {
+                        close_gpu(gpu)
+                        std.sys.Stdio.eprintln(message)
+                        return 1
+                    },
+                }
+                provide { Nvidia(move gpu) } { run(args, cfg) }
+            }
+        }
+    }
+}

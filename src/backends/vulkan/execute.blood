@@ -1,0 +1,149 @@
+namespace bloody_tokens
+
+priv fn command_for(commands: Commands, n: u64) -> u64 {
+    let i: u64 = 0
+    while (1u64 << i) < n { i += 1 }
+    commands.by_batch[i]
+}
+
+priv layer Nvidia(move gpu: Device): Backend needs { Vk, std.Unsafe } {
+    let lock: std.sync.Mutex<Device> = std.sync.Mutex.new(move gpu)
+
+    fn prepare(mut m: Matrix) fails { ModelError } {
+        let err = std.sync.Mutex.with<Device, Option<ModelError>>(lock) { mut g =>
+            try { prepare_gpu(mut g, mut m)?; Option.None } catch { e => Option.Some(e) }
+        }
+        if err is .Some(e) { fail e }
+    }
+
+    fn prepare_experts(mut m: Matrix, data: [u8]) fails { ModelError } {
+        let err = std.sync.Mutex.with<Device, Option<ModelError>>(lock) { mut g =>
+            try { upload_experts(mut g, mut m, data)?; Option.None } catch { e => Option.Some(e) }
+        }
+        if err is .Some(e) { fail e }
+    }
+
+    fn bind_block(cfg: Decoder, mut block: Block) fails { ModelError } {
+        let err = std.sync.Mutex.with<Device, Option<ModelError>>(lock) { mut g =>
+            try { bind_gpu_block(mut g, cfg, mut block)?; Option.None } catch { e => Option.Some(e) }
+        }
+        if err is .Some(e) { fail e }
+    }
+
+    fn compile(cfg: Decoder, mut stack: Stack) fails { ModelError } {
+        let err = std.sync.Mutex.with<Device, Option<ModelError>>(lock) { mut g =>
+            try {
+                if stack.mixer is .Some(m) { stack.mixer_set = bind_mixer(mut g, m)? }
+                if stack.lexical is .Some(lex) { stack.lexical_set = bind_lexical(mut g, cfg, lex)? }
+                compile_gpu(g, cfg, mut stack)?
+                Option.None
+            } catch { e => Option.Some(e) }
+        }
+        if err is .Some(e) { fail e }
+    }
+
+    fn mul(m: Matrix, x: [f32]) -> Vec<f32> {
+        std.sync.Mutex.with<Device, Vec<f32>>(lock) { mut g =>
+            let n = x.len()/m.cols
+            let y = zeros(m.rows*n)
+            if g.failed { return y }
+            upload_vector(g.input, x)
+            let cmd = command_for(m.commands, n)
+            if cmd == 0 || !submit(g, cmd) { g.failed = true; return y }
+            let bytes = y.len()*4
+            let _ = Vk.download(mut y.view_of_mut(), g.output.ptr, bytes)
+            y
+        }
+    }
+
+    fn run_stack(cfg: Decoder, stack: Stack, _files: [std.ReadMap], features: [f32], mut state: Cursor, pos: u64, mut x: [f32], verify: bool) {
+        let n = x.len()/cfg.hidden
+        let group = state.group.clone()
+        if group.is_empty() { group.push(Sequence { slot: state.slot, bank: state.bank, pos, count: n }) }
+        let size = group.len()
+        let width = n/size
+        let plan = if size == 4 { 2 } else if size == 2 { 1 } else { 0 }
+        let output = std.sync.Mutex.with<Device, Vec<f32>>(lock) { mut g =>
+            let y = zeros(x.len())
+            if g.failed || n == 0 || n > prefill_limit(g) || n%size != 0 || size != GPU_BATCHES[plan] || (size > 1 && !g.grouped) {
+                g.failed = true
+                return y
+            }
+            let params = std.ffi.MutPtr.from_raw<u32>(g.params.ptr)
+            params.write_at(0, g.context.to_u32())
+            // Stride over the dispatched rows, including padding. Otherwise
+            // extra rows in a solo prompt could select stale batch metadata.
+            let stride: u64 = 1
+            while stride < width { stride *= 2 }
+            params.write_at(1, stride.to_u32())
+            if cfg.experts.count > 0 {
+                params.write_at(2, (stride*size).to_u32())
+                // Lexical history always uses one binding across slots.
+                params.write_at(3, if g.grouped { 0 } else { group[0].slot.to_u32() })
+            }
+            for i in 0..size {
+                let seq = group[i]
+                if seq.pos + seq.count > g.context || seq.count > width || seq.slot >= g.slots {
+                    g.failed = true
+                    return y
+                }
+                let base = SEQUENCES+i*4
+                params.write_at(base, seq.pos.to_u32())
+                params.write_at(base+1, seq.bank.to_u32())
+                params.write_at(base+2, if g.grouped { seq.slot.to_u32() } else { 0 })
+                params.write_at(base+3, seq.count.to_u32())
+            }
+            let index = if g.grouped { plan } else { group[0].slot }
+            if !features.is_empty() {
+                upload_vector(Allocation { ptr: g.params.ptr+4*lexical_base(cfg) }, features)
+            }
+            upload_vector(g.output, x)
+            let cmd = if verify && width == 4 { stack.programs[index].verify } else { command_for(stack.programs[index], width) }
+            if cmd == 0 || !submit(g, cmd) { g.failed = true; return y }
+            let result = if stack.mixer.is_some() { g.input } else { g.output }
+            let _ = Vk.download(mut y.view_of_mut(), result.ptr, x.len()*4)
+            y
+        }
+        for i in 0..x.len() { x[i] = output[i] }
+    }
+
+    fn select(head: Matrix, x: [f32], sampling: [Sampling]) -> Vec<u64> {
+        std.sync.Mutex.with<Device, Vec<u64>>(lock) { mut g =>
+            let n = x.len()/head.cols
+            let ids = Vec.filled<u64>(n, 0)
+            if g.failed || n == 0 || n > 8 || sampling.is_empty() || (n > 4 && (sampling[0].proposal || sampling[0].temperature > 0.0)) {
+                g.failed = true
+                return ids
+            }
+            upload_vector(g.input, x)
+            let cmd = command_for(head.greedy, n)
+            if sampling[0].proposal && head.proposals.by_batch[0] != 0 { cmd = command_for(head.proposals, n) }
+            let params = std.ffi.MutPtr.from_raw<u32>(g.params.ptr)
+            if sampling[0].temperature > 0.0 {
+                for i in 0..n {
+                    let opts = sampling[i%sampling.len()]
+                    let base = SEQUENCES+4*i
+                    params.write_at(base, opts.temperature.to_bits())
+                    params.write_at(base+1, opts.top_p.to_bits())
+                    params.write_at(base+2, opts.seed)
+                    params.write_at(base+3, opts.step)
+                }
+                cmd = command_for(head.stochastic, n)
+            }
+            if cmd == 0 || !submit(g, cmd) { g.failed = true; return ids }
+            for i in 0..n { ids[i] = params.read_at(RESULT+i).to_u64() }
+            ids
+        }
+    }
+
+    fn group_size() -> u64 {
+        std.sync.Mutex.with<Device, u64>(lock) { mut g => if g.grouped { 4 } else { 1 } }
+    }
+
+    fn prefill_size() -> u64 { std.sync.Mutex.with<Device, u64>(lock) { mut g => prefill_limit(g) } }
+    fn failed() -> bool { std.sync.Mutex.with<Device, bool>(lock) { mut g => g.failed } }
+
+    fn close() {
+        std.sync.Mutex.with<Device, ()>(lock) { mut g => close_gpu(g) }
+    }
+}

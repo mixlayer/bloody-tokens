@@ -1,0 +1,111 @@
+namespace bloody_tokens
+
+// Metadata points into read-only shards. Only the current projection needs
+// an upload buffer. CPU expert weights and n-gram rows stay file-backed.
+priv linear struct Weights {
+    files: Vec<std.ReadMap>,
+    tensors: Map<str, Tensor> = Map.new<str, Tensor>(),
+}
+
+priv fn close_weights(move weights: Weights) {
+    let Weights { files, .. } = move weights
+    close_maps(move files)
+}
+
+priv fn close_maps(move files: Vec<std.ReadMap>) {
+    files.drain_with { move file => file.close() ?? () }
+}
+
+@derive(Copy)
+priv struct Tensor {
+    file: u64,
+    offset: u64,
+    groups: u64,
+    rows: u64,
+    cols: u64,
+    bytes: u64,
+}
+
+priv fn tensor_data(files: [std.ReadMap], t: Tensor) -> [u8] {
+    files[t.file].view_of()[t.offset..t.offset+t.groups*t.rows*t.cols*t.bytes]
+}
+
+priv fn take_tensor(mut t: Weights, name: str) -> Tensor fails { ModelError } {
+    let .Some(v) = t.tensors.remove(name) else { fail bad_model("Missing $name") }
+    v
+}
+
+priv fn read_shard(path: str, roots: [(str, str)], mut weights: Weights) needs { std.sys.Fs } fails { ModelError } {
+    let .Ok(file) = (try std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))) else {
+        fail bad_model("Cannot map $path")
+    }
+    errdefer { file.close() ?? () }
+    let data = file.view_of()
+    if data.len() < 8 { fail bad_model("Truncated safetensors header") }
+    let len = std.bytes.load_u64_le(data, 0)
+    if len > data.len() - 8 || len > 10000000 { fail bad_model("Invalid header size") }
+    let base = 8 + len
+    let .Ok(.Object { keys, values }) = (try std.json.Value.parse_bytes(data[8..base])) else {
+        fail bad_model("Invalid safetensors header")
+    }
+    for i in 0..keys.len() {
+        let key = keys[i].clone()
+        let name = ""
+        for (prefix, replacement) in roots {
+            if key.starts_with(prefix) {
+                name = replacement.clone()
+                name.push(key[prefix.len()..key.len()])
+                break
+            }
+        }
+        if name.is_empty() { continue }
+        let shape = field(values[i], "shape")
+        let range = field(values[i], "data_offsets")
+        let dtype = field(values[i], "dtype").as_str() ?? ""
+        let bytes: u64 = if dtype == "F32" { 4 } else if dtype == "BF16" { 2 } else if dtype == "I64" { 8 } else { 0 }
+        let rank = shape.len()
+        if !shape.is_array() || rank == 0 || rank > 3 { fail bad_model("Bad rank for $key") }
+        let groups = if rank == 3 { (shape.at(0) ?? std.json.Value.Null).as_u64() ?? 0 } else { 1 }
+        let rows = if rank == 1 { 1 } else { (shape.at(rank-2) ?? std.json.Value.Null).as_u64() ?? 0 }
+        let cols = (shape.at(rank-1) ?? std.json.Value.Null).as_u64() ?? 0
+        let start = (range.at(0) ?? std.json.Value.Null).as_u64() ?? std.u64.MAX
+        let end = (range.at(1) ?? std.json.Value.Null).as_u64() ?? 0
+        if start >= end || end > data.len() - base || groups > 65536 || rows > 16777216 || cols > 1048576 ||
+            end - start != bytes * groups * rows * cols {
+            fail bad_model("Bad tensor bounds for $key")
+        }
+        if weights.tensors.contains(name) { fail bad_model("Duplicate tensor $key") }
+        weights.tensors.insert(name, Tensor { file: weights.files.len_linear(), offset: base+start, groups, rows, cols, bytes })
+    }
+    weights.files.push_linear(move file)
+}
+
+priv fn shard_files(dir: str) -> Vec<str> needs { std.sys.Fs } fails { ModelError } {
+    let path = "$dir/model.safetensors.index.json"
+    if (try std.sys.Fs.lstat(path)).is_err() { return ["model.safetensors"] }
+    let text = read_model_file(path)?
+    let .Ok(index) = (try std.json.Value.parse(text)) else { fail bad_model("Invalid $path") }
+    let .Object { keys, values } = field(index, "weight_map") else { fail bad_model("Expected weight_map in $path") }
+    let files: Vec<str> = []
+    for i in 0..keys.len() {
+        let name = values[i].as_str() ?? ""
+        if !name.ends_with(".safetensors") || name.contains("/") || name.contains("\\") || name.contains("\u{0}") {
+            fail bad_model("Invalid shard name in $path")
+        }
+        if !files.contains(name) { files.push(name) }
+    }
+    if files.is_empty() { fail bad_model("Empty weight_map in $path") }
+    files
+}
+
+// An uploaded expert bank can be a GiB. Release the source pages before
+// loading the next bank on unified-memory devices. CPU banks retain their
+// shared projection bytes and continue to use the mapped expert weights.
+priv fn release_upload(dir: str, names: [str], files: [std.ReadMap], matrix: Matrix) needs { std.sys.Fs } {
+    if !matrix.data.is_empty() { return }
+    let .Some(t) = matrix.source else { return }
+    files[t.file].advise(.DontNeed) ?? ()
+    let .Ok(fd) = (try std.sys.Fs.open("$dir/${names[t.file]}", .Read)) else { return }
+    defer std.sys.close_quiet(move fd)
+    std.sys.advise_file(fd.borrow(), t.offset, t.rows*t.cols*t.groups*t.bytes, .DontNeed) ?? ()
+}

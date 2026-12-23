@@ -1,0 +1,217 @@
+namespace bloody_tokens
+
+priv fn Spirv.buffer(mut s: Spirv, array: u32, block: u32, ptr: u32, var: u32, element: u32) {
+    s.emit(29, [array, element])
+    s.emit(30, [block, array])
+    s.emit(32, [ptr, 12, block])
+    s.emit(59, [ptr, var, 12])
+}
+
+priv fn Spirv.load4(mut s: Spirv, var: u32, idx: u32, ptr: u32, kind: u32) -> u32 {
+    let address = s.value(65, ptr, [var, 34, idx])
+    s.value(61, kind, [address])
+}
+
+// In the row-major fallback each subgroup owns one output. Tiled weights
+// instead assign 16 subgroups to a block of 16 outputs. Each subgroup
+// loads contiguous 16x16 tiles, then a shared-memory transpose restores
+// the original per-row reduction order. The extra column avoids bank conflicts.
+priv fn matvec_shader(width: u64, batch: u64) -> Vec<u32> {
+    build_matvec(width, batch, false)
+}
+
+priv fn build_matvec(width: u64, batch: u64, tiles: bool) -> Vec<u32> {
+    projection_kernel(width, batch, tiles, 0, 0, false)
+}
+
+// Expert workgroups read the router's selected row group on device.
+// A single selected expert uses the same vectorized BF16 inner loop.
+priv fn projection_kernel(width: u64, batch: u64, tiles: bool, routes: u64, active: u64, down: bool) -> Vec<u32> {
+    let s = Spirv {}
+    // IDs 1..12 are types, 13..24 describe the three SSBOs, 25..27 are
+    // builtins, 28 is the entry point. The header's id bound is fixed up last.
+    s.emit(17, [1]) // Shader
+    s.emit(17, [61]) // GroupNonUniform
+    s.emit(17, [63]) // GroupNonUniformArithmetic
+    s.emit(14, [0, 1]) // Logical GLSL450
+    s.emit(15, [5, 28, 0x6e69616d, 0, 25, 26, 27, 47])
+    s.emit(16, [28, 17, if tiles { 512 } else { 128 }, 1, 1])
+    s.emit(71, [47, 11, 24]) // NumWorkgroups
+    s.emit(71, [25, 11, 26]) // WorkgroupId
+    s.emit(71, [26, 11, 40]) // SubgroupId
+    s.emit(71, [27, 11, 41]) // SubgroupLocalInvocationId
+    for j in 0..3 {
+        let base: u32 = 13 + j.to_u32() * 4
+        s.emit(71, [base, 6, if j == 2 { 4 } else { 16 }])
+        s.emit(71, [base + 1, 2])
+        s.emit(72, [base + 1, 0, 35, 0])
+        s.emit(71, [base + 3, 34, 0])
+        s.emit(71, [base + 3, 33, j.to_u32()])
+        if j < 2 { s.emit(71, [base + 3, 24]) }
+    }
+    if active != 0 {
+        s.emit(71, [57, 34, 0])
+        s.emit(71, [57, 33, 3])
+    }
+    s.emit(19, [1])
+    s.emit(20, [2])
+    s.emit(21, [3, 32, 0])
+    s.emit(22, [4, 32])
+    s.emit(23, [5, 3, 4]) // uvec4
+    s.emit(23, [6, 4, 4]) // vec4
+    s.emit(23, [7, 3, 3])
+    s.emit(32, [8, 1, 7])
+    s.emit(32, [9, 1, 3])
+    s.emit(32, [10, 12, 5])
+    s.emit(32, [11, 12, 6])
+    s.emit(32, [12, 12, 4])
+    s.buffer(13, 14, 15, 16, 5)
+    s.buffer(17, 18, 19, 20, 6)
+    s.buffer(21, 22, 23, 24, 4)
+    if active != 0 {
+        s.emit(59, [23, 57, 12])
+        s.emit(43, [3, 58, routes.to_u32()])
+        s.emit(43, [3, 59, active.to_u32()])
+        s.emit(43, [3, 60, (width/4).to_u32()])
+        s.emit(43, [3, 61, GPU_BATCH.to_u32()])
+        s.emit(43, [3, 62, 0xffffffff])
+    }
+    s.emit(59, [8, 47, 1])
+    s.emit(59, [8, 25, 1])
+    s.emit(59, [9, 26, 1])
+    s.emit(59, [9, 27, 1])
+    s.emit(33, [29, 1])
+    s.emit(43, [3, 30, 16])
+    s.emit(43, [3, 31, 0xffff0000])
+    s.emit(44, [5, 32, 30, 30, 30, 30])
+    s.emit(44, [5, 33, 31, 31, 31, 31])
+    s.emit(43, [3, 34, 0])
+    s.emit(43, [3, 35, 1])
+    s.emit(43, [3, 36, 2])
+    s.emit(43, [3, 37, 3])
+    s.emit(43, [3, 38, if tiles { 16 } else { 4 }])
+    if tiles {
+        s.emit(43, [3, 48, (batch*16*33).to_u32()])
+        s.emit(28, [49, 4, 48])
+        s.emit(32, [50, 4, 49])
+        s.emit(32, [51, 4, 4])
+        s.emit(59, [50, 52, 4])
+        s.emit(43, [3, 53, 33])
+        s.emit(43, [3, 54, 0x108])
+        s.emit(43, [3, 55, 16*33])
+        s.emit(43, [3, 56, 32])
+    }
+    s.emit(43, [3, 39, width.to_u32() / 8])
+    s.emit(43, [4, 40, 0])
+    s.emit(44, [6, 41, 40, 40, 40, 40])
+    s.emit(43, [4, 42, 0x3f800000])
+    s.emit(44, [6, 43, 42, 42, 42, 42])
+    let offsets: Vec<u32> = []
+    for i in 0..width / 256 { offsets.push(s.value(43, 3, [i.to_u32() * 32])) }
+    let inputs: Vec<u32> = []
+    for t in 0..batch { inputs.push(s.value(43, 3, [(t * width / 4).to_u32()])) }
+    s.emit(54, [1, 28, 0, 29])
+    s.emit(248, [44])
+    let group = s.value(61, 7, [25])
+    let gx = s.value(81, 3, [group, 0])
+    let sub = s.value(61, 3, [26])
+    let lane = s.value(61, 3, [27])
+    let base = s.value(132, 3, [gx, 38])
+    let row = s.value(128, 3, [base, sub])
+    let start = if tiles { s.plus(s.times(base, 39), s.times(sub, 56)) } else { s.times(row, 39) }
+    let col_lane = if tiles { s.plus(s.times(sub, 36), s.rem(lane, 36)) } else { lane }
+    let groups = s.value(61, 7, [47])
+    let count = s.value(81, 3, [groups, 0])
+    let rows = s.value(132, 3, [count, 38])
+    let activation: u32 = 34
+    let dest = row
+    let live: u32 = 0
+    if active != 0 {
+        let job = s.value(81, 3, [group, 1])
+        let token = s.quot(job, 59)
+        let offset = s.plus(58, s.times(job, 36))
+        let id = s.value(124, 3, [s.value(61, 4, [s.value(65, 12, [57, 34, offset])])])
+        live = s.when(s.lt(id, 62))
+        start = s.times(s.plus(s.times(id, rows), row), 39)
+        activation = s.times(if down { job } else { token }, 60)
+        dest = s.plus(row, s.times(if down { s.plus(job, 61) } else { job }, rows))
+    }
+    let acc0 = Vec.filled<u32>(batch, 41)
+    let acc1 = Vec.filled<u32>(batch, 41)
+    let folded = Vec.filled<u32>(batch, 40)
+    // Input widths are multiples of 256. Each lane loads
+    // eight BF16s and widens the even/odd halves with one shift and mask.
+    for off in offsets {
+        let j = s.plus(off, col_lane)
+        let ij = if tiles { s.plus(start, s.plus(s.times(off, 30), lane)) } else { s.plus(start, j) }
+        let w = s.load4(16, ij, 10, 5)
+        let lo = s.value(196, 5, [w, 32])
+        let hi = s.value(199, 5, [w, 33])
+        let a = s.value(124, 6, [lo])
+        let b = s.value(124, 6, [hi])
+        let col = s.value(132, 3, [j, 36])
+        if active != 0 { col = s.plus(activation, col) }
+        for t in 0..batch {
+            let xi = s.value(128, 3, [col, inputs[t]])
+            let xj = s.value(128, 3, [xi, 35])
+            let x = s.load4(20, xi, 11, 6)
+            let y = s.load4(20, xj, 11, 6)
+            let even = s.value(79, 6, [x, y, 0, 2, 4, 6])
+            let odd = s.value(79, 6, [x, y, 1, 3, 5, 7])
+            // For long prefill batches, fold each vector immediately so a
+            // lane carries one accumulator per token across weight loads.
+            if batch > 4 {
+                let left = s.value(148, 4, [a, even])
+                let right = s.value(148, 4, [b, odd])
+                folded[t] = s.value(129, 4, [folded[t], s.value(129, 4, [left, right])])
+                continue
+            }
+            let u = s.value(133, 6, [a, even])
+            let v = s.value(133, 6, [b, odd])
+            acc0[t] = s.value(129, 6, [acc0[t], u])
+            acc1[t] = s.value(129, 6, [acc1[t], v])
+        }
+    }
+    let results: Vec<u32> = []
+    for t in 0..batch {
+        if batch > 4 {
+            results.push(folded[t])
+            continue
+        }
+        let sum = s.value(129, 6, [acc0[t], acc1[t]])
+        let partial = s.value(148, 4, [sum, 43])
+        results.push(partial)
+    }
+    if tiles {
+        let at = s.plus(s.times(s.quot(lane, 36), 53), col_lane)
+        for result in results {
+            let ptr = s.value(65, 51, [52, at])
+            s.emit(62, [ptr, result])
+            at = s.plus(at, 55)
+        }
+        s.emit(224, [36, 36, 54])
+        let src = s.plus(s.times(sub, 53), lane)
+        for i in 0..batch {
+            let ptr = s.value(65, 51, [52, src])
+            results[i] = s.value(61, 4, [ptr])
+            src = s.plus(src, 55)
+        }
+    }
+    for i in 0..batch { results[i] = s.value(350, 4, [37, 0, results[i]]) }
+    let leader = s.value(170, 2, [lane, 34])
+    s.emit(247, [46, 0])
+    s.emit(250, [leader, 45, 46])
+    s.emit(248, [45])
+    for result in results {
+        let dst = s.value(65, 12, [24, 34, dest])
+        s.emit(62, [dst, result])
+        dest = s.value(128, 3, [dest, rows])
+    }
+    s.emit(249, [46])
+    s.emit(248, [46])
+    if active != 0 { s.join(live) }
+    s.emit(253, [])
+    s.emit(56, [])
+    s.words[3] = s.next
+    s.words
+}

@@ -1,0 +1,315 @@
+namespace bloody_tokens
+
+priv const GPU_BATCH: u64 = 1024
+priv const GPU_BATCHES: [u64; 11] = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, GPU_BATCH]
+
+priv fn prefill_limit(g: Device) -> u64 { if g.tiles { GPU_BATCH } else { 32 } }
+
+priv fn validate_gpu(c: Decoder) fails { ModelError } {
+    let f = c.full
+    if c.hidden%256 != 0 || c.intermediate%256 != 0 || full_width(f)%256 != 0 || f.rotary%64 != 0 ||
+        f.dim%32 != 0 || c.vocab%4 != 0 || c.vocab > 4*65535 {
+        fail bad_model("Vulkan requires 256-wide matrix tiles, 32-wide heads, rotary pairs in groups of 32 and at most 262140 rows")
+    }
+    let d = c.delta
+    if c.layers.contains(.Delta) && (d.key_dim%32 != 0 || d.value_dim%32 != 0 ||
+        delta_width(d)%256 != 0 || delta_width(d)%d.key_dim != 0 || delta_rows(d)%4 != 0) {
+        fail bad_model("Unsupported Vulkan DeltaNet dimensions")
+    }
+}
+
+priv fn configure_kernels(mut g: Device, c: Decoder) needs { Vk, std.Unsafe } fails { ModelError } {
+    let h = c.hidden
+    if g.tiles {
+        install(mut g, "pack", pack_shader(false))?
+        install(mut g, "split", pack_shader(true))?
+        install(mut g, "fold", fold_shader())?
+        install(mut g, "reorder", tile_weights_shader())?
+    }
+    if c.experts.count != 0 { install_sparse(mut g, c)? }
+    install(mut g, "input", norm_shader(h, c.epsilon, false))?
+    install(mut g, "pre", norm_shader(h, c.epsilon, true))?
+    install(mut g, "swiglu", swiglu_shader(c.intermediate))?
+    install(mut g, "residual", residual_shader())?
+    if c.layers.contains(.Full) || c.predictor {
+        if c.full.index.budget > 0 && g.context >= c.full.index.budget+c.full.index.ratio {
+            install(mut g, "index_compress", index_compress_shader(h, c.full, c.epsilon))?
+            install(mut g, "index_score", index_score_shader(h, c.full, c.epsilon))?
+            install(mut g, "index_select", index_select_shader(c.full))?
+        }
+        install(mut g, "query", rotary_shader(h, c.full, c.epsilon, false))?
+        install(mut g, "key", rotary_shader(h, c.full, c.epsilon, true))?
+        install(mut g, "attention", attention_shader(h, c.full))?
+        install(mut g, "merge", merge_shader(c.full, PARTS))?
+        let heads = attention_heads(c.full)
+        if heads > 1 {
+            install(mut g, "grouped_attention", attention_kernel(h, c.full, PREFILL_PARTS, heads))?
+            install(mut g, "grouped_merge", merge_shader(c.full, PREFILL_PARTS))?
+        }
+    }
+    if c.layers.contains(.Delta) {
+        for batch in [1u64, 2, 4, 8] {
+            install(mut g, "conv/$batch", conv_shader(h, c.delta, batch))?
+            install(mut g, "recurrence/$batch", recurrence_shader(h, c.delta, batch))?
+        }
+        install(mut g, "gate", delta_gate_shader(h, c.delta, c.epsilon))?
+    }
+}
+
+priv fn record_matrix(g: Device, cmd: u64, m: Matrix, n: u64) needs { Vk } fails { ModelError } {
+    if g.tiles && (n >= 16 || split_projection(m, n)) {
+        let height = std.num.max(16, std.num.min(n, 64))
+        let width = tile_width(m.rows, n)
+        dispatch(g, cmd, if n == 8 { "split" } else { "pack" }, m.set, m.cols/64, n)?
+        dispatch(g, cmd, "gemm/${m.cols}/$height/$width", m.set, std.num.max(1, n/height), m.rows/width)?
+        if n == 8 { dispatch(g, cmd, "fold", m.set, m.rows/4, 1)? }
+    } else if is_tiled(g, m) {
+        dispatch(g, cmd, "tiled/${m.cols}/$n", m.set, m.rows/16, 1)?
+    } else {
+        dispatch(g, cmd, "linear/${m.cols}/$n", m.set, m.rows/4, 1)?
+    }
+}
+
+priv fn record_head(mut g: Device, m: Matrix, n: u64, k: u64) -> u64 needs { Vk, std.Unsafe } fails { ModelError } {
+    let cmd = begin_commands(g)?
+    record_matrix(g, cmd, m, n)?
+    record_selection(mut g, cmd, m, n, k)?
+}
+
+priv fn record_selection(mut g: Device, cmd: u64, m: Matrix, n: u64, k: u64) -> u64 needs { Vk, std.Unsafe } fails { ModelError } {
+    let count = m.rows
+    let src: u64 = 0
+    let dst: u64 = 0
+    while count > 1 {
+        let groups = (count+31)/32
+        // Each reduction level keeps all rows disjoint.
+        let key = "top/$k/$count/$n"
+        if !g.pipelines.contains(key) {
+            install(mut g, key, candidates_shader(count, k, src, dst, count == m.rows))?
+        }
+        dispatch(g, cmd, key, m.set, groups, n)?
+        src = dst
+        dst += groups*n*2*k
+        count = groups
+    }
+    if k > 1 {
+        install(mut g, "sample/$n", nucleus_shader(src))?
+        dispatch(g, cmd, "sample/$n", m.set, 1, n)?
+    }
+    end_commands(cmd)?
+}
+
+priv fn is_tiled(g: Device, m: Matrix) -> bool { g.tiles && m.rows%16 == 0 }
+
+priv fn is_head(m: Matrix) -> bool { m.role == .Shared || m.role == .Head }
+
+// Reuse output scratch as an upload window. A large projection can span
+// multiple windows, each containing a whole number of 16-row tiles.
+priv fn upload_tiles(mut g: Device, m: Matrix, compact: u64) -> u64 needs { Vk, std.Unsafe } fails { ModelError } {
+    let set = bind_storage(mut g, m.data.len(), [])?
+    let stride = m.cols*2
+    let chunk = std.num.min(g.output_bytes/stride, 65535)/16*16
+    if chunk == 0 || m.rows%16 != 0 { fail bad_model("Matrix does not fit Vulkan tile layout") }
+    let first: u64 = 0
+    while first < m.rows {
+        let count = std.num.min(chunk, m.rows-first)
+        let bytes = m.data.view_of()[first*stride..(first+count)*stride]
+        let _ = Vk.upload(g.output.ptr, bytes, bytes.len())
+        let params = std.ffi.MutPtr.from_raw<u32>(g.params.ptr)
+        params.write_at(0, (first*stride/4).to_u32())
+        let cmd = begin_commands(g)?
+        dispatch(g, cmd, "reorder", set, m.cols/64, count)?
+        if compact != 0 { dispatch(g, cmd, "compact", compact, m.cols/128, count)? }
+        let ready = end_commands(cmd)?
+        if !submit(g, ready) { fail bad_model("Vulkan weight tiling failed") }
+        Vk.free_command(g.device, g.commands, 1, [cmd])
+        first += count
+    }
+    set
+}
+
+priv fn prepare_gpu(mut g: Device, mut m: Matrix) needs { Vk, std.Unsafe } fails { ModelError } {
+    if m.role == .Embedding { return }
+    if m.cols%256 != 0 || m.rows%4 != 0 { fail bad_model("Unsupported matrix tile for Vulkan") }
+    let head = is_head(m)
+    let tiled = is_tiled(g, m)
+    let compact: u64 = 0
+    if head && g.compact && tiled {
+        install(mut g, "compact", compact_shader(m.cols, m.rows))?
+        compact = bind_storage(mut g, m.rows*m.cols/128*132, [])?
+    }
+    m.set = if tiled { upload_tiles(mut g, m, compact)? } else { bind_storage(mut g, m.data.len(), m.data.view_of())? }
+    if m.role != .Shared { m.data = std.bytes.Bytes.new() }
+    for i in 0..GPU_BATCHES.len() {
+        let n = GPU_BATCHES[i]
+        if n > prefill_limit(g) || (n > 8 && head) { break }
+        if g.tiles && (n >= 16 || split_projection(m, n)) {
+            let height = std.num.max(16, std.num.min(n, 64))
+            let width = tile_width(m.rows, n)
+            let key = "gemm/${m.cols}/$height/$width"
+            if !g.pipelines.contains(key) { install(mut g, key, gemm_shader(m.cols, height, width))? }
+        } else {
+            let kind = if tiled { "tiled" } else { "linear" }
+            let key = "$kind/${m.cols}/$n"
+            if !g.pipelines.contains(key) { install(mut g, key, build_matvec(m.cols, n, tiled))? }
+        }
+        // Only the MTP bridge and the diagnostic logits path need standalone
+        // commands. All transformer projections are part of the stack.
+        if m.role == .Linear || head {
+            let cmd = begin_commands(g)?
+            record_matrix(g, cmd, m, n)?
+            m.commands.by_batch[i] = end_commands(cmd)?
+        }
+    }
+    if head {
+        for i in 0..4 { m.greedy.by_batch[i] = record_head(mut g, m, GPU_BATCHES[i], 1)? }
+        if compact != 0 {
+            for i in 0..3 {
+                let n = GPU_BATCHES[i]
+                let key = "proposal/$n"
+                install(mut g, key, proposal_shader(m.cols, m.rows, n))?
+                let cmd = begin_commands(g)?
+                dispatch(g, cmd, key, compact, m.rows/16, 1)?
+                m.proposals.by_batch[i] = record_selection(mut g, cmd, m, n, 1)?
+            }
+        }
+        for i in 0..3 { m.stochastic.by_batch[i] = record_head(mut g, m, GPU_BATCHES[i], TOP_K)? }
+    }
+}
+
+priv fn push_weights(mut bytes: std.bytes.Bytes, weights: [f32]) {
+    for w in weights { bytes.push_u32_le(w.to_bits()) }
+}
+
+priv fn bind_gpu_block(mut g: Device, c: Decoder, mut b: Block) needs { Vk, std.Unsafe } fails { ModelError } {
+    let data = std.bytes.Bytes.new()
+    if b.mixer is .Some(m) { b.mixer_set = bind_mixer(mut g, m)? }
+    if b.router.is_some() { return }
+    push_weights(mut data, b.input_norm)
+    let slots = if g.grouped { g.slots } else { 1 }
+    let size = match b.op {
+        .SwiGLU => c.hidden,
+        .Full { q_norm, k_norm } => {
+            push_weights(mut data, q_norm)
+            push_weights(mut data, k_norm)
+            let half = c.full.rotary / 2
+            for j in 0..half {
+                let freq = std.f32.pow(c.full.theta, -j.to_f32()/half.to_f32())
+                data.push_u32_le(freq.to_bits())
+            }
+            if b.indexer is .Some(index) {
+                push_weights(mut data, index.query)
+                push_weights(mut data, index.key)
+            }
+            kv_offset(c.hidden, c.full) + g.context*cache_width(c.full)*slots
+        },
+        .Delta { conv, decay, bias, norm } => {
+            let d = c.delta
+            for k in 0..d.taps {
+                for j in 0..delta_channels(d) { data.push_u32_le(conv[j*d.taps+k].to_bits()) }
+            }
+            push_weights(mut data, decay)
+            push_weights(mut data, bias)
+            push_weights(mut data, norm)
+            let layout = delta_layout(c.hidden, d)
+            layout.history + (layout.size-layout.history)*slots
+        },
+    }
+    if g.grouped || b.op is .SwiGLU {
+        // Stateless branches can share the same read-only norm across slots.
+        let set = bind_storage(mut g, size*4, data.view_of())?
+        b.sets = Vec.filled<u64>(g.slots, set)
+    } else {
+        for _ in 0..g.slots { b.sets.push(bind_storage(mut g, size*4, data.view_of())?) }
+    }
+}
+
+// One reusable command buffer per sequence count and width. The only host
+// payloads for a stack are embeddings, the cursor and final hidden states.
+priv fn record_stack(g: Device, c: Decoder, stack: Stack, slot: u64, width: u64, sequences: u64, verify: bool) -> u64 needs { Vk } fails { ModelError } {
+    let cmd = begin_commands(g)?
+    let pre = "input"
+    // Steps 1, 2 and 4 save every speculative prefix. Longer prompts
+    // use a loop bounded by each sequence’s actual length.
+    let step = if width > 2 && !verify { 8 } else { width }
+    let n = sequences*width
+    let mode = "embed_streams"
+    for i in 0..stack.blocks.len() {
+        let b = stack.blocks.view_of()[i]
+        if b.mixer is .Some(m) {
+            if i+2 == c.lexical.layer*2 && stack.lexical is .Some(lex) {
+                let set = stack.lexical_set
+                dispatch(g, cmd, "lexical_input", set, c.hidden/32, n)?
+                record_matrix(g, cmd, lex.projection, n)?
+                dispatch(g, cmd, "lexical_gate", set, c.experts.streams, n)?
+                dispatch(g, cmd, "lexical_conv", set, mixer_width(c)/32, sequences)?
+                mode = "cached"
+            }
+            record_mixer(g, cmd, c, m, b.mixer_set, n, mode, true)?
+            mode = "inject"
+            if b.router is .Some(router) {
+                record_experts(g, cmd, c, b, router, n)?
+                continue
+            }
+        } else {
+            dispatch(g, cmd, pre, b.sets[slot], n, 1)?
+            pre = "pre"
+        }
+        let set = b.sets[slot]
+        record_matrix(g, cmd, b.proj, n)?
+        match b.op {
+            .SwiGLU => dispatch(g, cmd, "swiglu", set, b.out.cols/32, n)?,
+            .Full { .. } => {
+                let f = c.full
+                dispatch(g, cmd, "query", set, f.heads, n)?
+                dispatch(g, cmd, "key", set, f.kv_heads, n)?
+                if f.index.budget > 0 && g.context >= f.index.budget+f.index.ratio {
+                    dispatch(g, cmd, "index_compress", set, 1, n)?
+                    dispatch(g, cmd, "index_score", set, INDEX_WORKERS, n)?
+                    dispatch(g, cmd, "index_select", set, 1, n)?
+                }
+                let heads = attention_heads(f)
+                if n >= 128 && heads > 1 {
+                    dispatch(g, cmd, "grouped_attention", set, n, f.heads*PREFILL_PARTS/heads)?
+                    dispatch(g, cmd, "grouped_merge", set, f.heads, n)?
+                } else {
+                    dispatch(g, cmd, "attention", set, f.heads*PARTS, n)?
+                    dispatch(g, cmd, "merge", set, f.heads, n)?
+                }
+            },
+            .Delta { .. } => {
+                let d = c.delta
+                dispatch(g, cmd, "conv/$step", set, delta_channels(d)/d.key_dim, sequences)?
+                dispatch(g, cmd, "recurrence/$step", set, delta_width(d)/(if step > 4 { 4 } else { 1 }), sequences)?
+                dispatch(g, cmd, "gate", set, d.values, n)?
+            },
+        }
+        record_matrix(g, cmd, b.out, n)?
+    }
+    if stack.mixer is .Some(last) {
+        record_mixer(g, cmd, c, last, stack.mixer_set, n, "inject", false)?
+    } else {
+        dispatch(g, cmd, "residual", stack.blocks[0].sets[slot], c.hidden/32, n)?
+    }
+    end_commands(cmd)?
+}
+
+priv fn compile_gpu(g: Device, c: Decoder, mut stack: Stack) needs { Vk } fails { ModelError } {
+    // With a shared binding the cursor selects the slot at execution time.
+    // Fall back to individual bindings when the storage range is too small.
+    let plans = if g.grouped { 3 } else { g.slots }
+    for i in 0..plans {
+        let slot = if g.grouped { 0 } else { i }
+        let sequences = if g.grouped { GPU_BATCHES[i] } else { 1 }
+        let program = Commands {}
+        for j in 0..GPU_BATCHES.len() {
+            let width = GPU_BATCHES[j]
+            if width*sequences > prefill_limit(g) { break }
+            program.by_batch[j] = record_stack(g, c, stack, slot, width, sequences, false)?
+            if width == 4 && sequences == 1 && c.predictor {
+                program.verify = record_stack(g, c, stack, slot, width, sequences, true)?
+            }
+        }
+        stack.programs.push(program)
+    }
+}

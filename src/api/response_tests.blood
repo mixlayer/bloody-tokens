@@ -1,0 +1,71 @@
+namespace bloody_tokens
+
+test "non-streaming response reports the limit and actual token usage" {
+    let g = generation(Options { max_output_tokens: 1 }, 12, 1000000000)
+    let out = std.bytes.Bytes.new()
+    g.count = 1
+    append_text(mut g, "ok", false, mut out)
+    finish(mut g, false, mut out)
+    let v = std.json.Value.parse_bytes(out)?
+    assert v.get("status")?.as_str() == .Some("incomplete")
+    assert v.get("incomplete_details")?.get("reason")?.as_str() == .Some("max_output_tokens")
+    assert v.get("usage")?.get("total_tokens")?.as_u64() == .Some(13)
+    let msg = v.get("output")?.at(0)?
+    assert msg.get("type")?.as_str() == .Some("message")
+    assert msg.get("content")?.at(0)?.get("text")?.as_str() == .Some("ok")
+}
+
+test "SSE joins split UTF-8 and escapes embedded newlines" {
+    let g = generation(Options { format: .Events }, 6, 100)
+    let out = std.bytes.Bytes.new()
+    start_events(mut g, mut out)
+    let bytes = std.bytes.of_str("☀\n\"")
+    append_text(mut g, bytes.view_of()[0..1], false, mut out)
+    assert g.sequence == 4 && g.text == ""
+    append_text(mut g, bytes.view_of()[1..5], false, mut out)
+    assert g.sequence == 5 && g.text == "☀\n\""
+    finish(mut g, false, mut out)
+    let lines = out.to_str()?.lines()
+    let index: u64 = 0
+    for line in lines {
+        if !line.starts_with("data: ") { continue }
+        let data = std.json.Value.parse(line[6..line.len()])?
+        assert data.get("sequence_number")?.as_u64() == .Some(index)
+        if index == 4 { assert data.get("delta")?.as_str() == .Some(g.text.clone()) }
+        if index == 8 { assert data.get("type")?.as_str() == .Some("response.completed") }
+        index += 1
+    }
+    assert index == 9
+}
+
+test "verified decoding emits only the matching prefix and the correction" {
+    let tokens: Vec<std.bytes.Bytes> = []
+    for piece in ["a", "b", "c"] {
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_str(piece)
+        tokens.push(move bytes)
+    }
+    let tok = Tokenizer {
+        unicode: unicode_tables(), tokens,
+        specials: [], singles: [], merges: Map.new<u64, Merge>(),
+    }
+    let job = Job { prompt: [0], pos: 5, cache: Cursor { bank: 3 }, seed: 0, speculate: true,
+        drafts: [0, 1, 2], drafted: 3, generation: generation(Options {}, 1, 1) }
+    let out = std.bytes.Bytes.new()
+    assert accept(tok, mut job, [0, 2, 1, 1], true, mut out)
+    assert job.generation.text == "ac" && job.generation.count == 2
+    assert job.pos == 3 && job.cache.bank == 1 && job.token == 2
+}
+
+test "scheduler skips pending responses and separates sampling modes" {
+    let job = Job { prompt: [1, 2], cache: Cursor {}, seed: 0, speculate: false,
+        generation: generation(Options { temperature: 0.8 }, 2, 1) }
+    assert batchable(job, 8, true, false, true)
+    assert !batchable(job, 1, true, false, true)
+    assert !batchable(job, 8, true, false, false)
+    job.ready = true
+    assert !batchable(job, 8, true, false, true)
+    job.ready = false
+    job.pos = 2
+    assert batchable(job, 8, false, false, true)
+}

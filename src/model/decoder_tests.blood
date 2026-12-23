@@ -1,0 +1,15 @@
+namespace bloody_tokens
+
+test "rejected draft restores recurrent and full attention state" {
+    let state: Vec<Cache> = []
+    let undo: Vec<Cache> = []
+    for i in 0..3 {
+        state.push(Cache { history: [7.0], state: [8.0] })
+        undo.push(Cache { history: [2.0], state: [i.to_f32()] })
+    }
+    state.push(Cache { kv: 1024, history: zeros(3072), state: zeros(3072) })
+    let cursor = Cursor { layers: move state, undo: move undo }
+    rollback(mut cursor)
+    for i in 0..3 { assert cursor.layers[i].state[0] == i.to_f32() && cursor.layers[i].history[0] == 2.0 }
+    assert cursor.layers[3].state.len() == 2048 && cursor.layers[3].history.len() == 2048
+}

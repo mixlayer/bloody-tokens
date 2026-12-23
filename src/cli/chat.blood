@@ -1,0 +1,114 @@
+namespace bloody_tokens
+
+priv const CHAT_HELP: str = "Send a message with Enter. Use /paste for multiple lines, /clear to start over, or /quit to exit."
+
+priv fn read_message(mut input: std.io.StdinLineReader, mut turns: Vec<Turn>, interactive: bool) -> Option<str>
+    needs { std.sys.Stdio } fails { std.sys.IoError, std.io.TooLong, std.Malformed } {
+    loop {
+        if interactive { std.sys.Stdio.write_err_bytes("You › ")? }
+        let .Some(line) = input.next_line()? else {
+            if interactive { std.sys.Stdio.eprintln("") }
+            return .None
+        }
+        let cmd = line.trim()
+        if cmd.is_empty() { continue }
+        if cmd == "/quit" || cmd == "/exit" { return .None }
+        if cmd == "/help" {
+            std.sys.Stdio.eprintln(CHAT_HELP)
+            continue
+        }
+        if cmd == "/clear" || cmd == "/reset" {
+            turns.clear()
+            if interactive { std.sys.Stdio.eprintln("Conversation cleared.") }
+            continue
+        }
+        if cmd == "/paste" {
+            if interactive { std.sys.Stdio.eprintln("End your message with /send on its own line.") }
+            let lines: Vec<str> = []
+            while input.next_line()? is .Some(part) {
+                if part.trim() == "/send" { break }
+                lines.push(move part)
+            }
+            let message = std.text.join(lines, "\n")
+            if message.trim().is_empty() { continue }
+            return .Some(move message)
+        }
+        return .Some(move line)
+    }
+}
+
+// A generated escape sequence must not change terminal state. Redirected
+// output receives the original UTF-8 bytes, including any control characters.
+priv fn write_reply(chunk: [u8], terminal: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if chunk.len() == 0 { return }
+    if !terminal { return std.sys.Stdio.write_out(chunk)? }
+    let text = std.text.from_utf8_lossy(chunk)
+    let safe = std.bytes.Bytes.new()
+    for ch in text.chars() {
+        if ch == 9 || ch == 10 || (ch >= 32 && ch < 127) || ch >= 160 {
+            let _ = safe.push_scalar(ch)
+        }
+    }
+    std.sys.Stdio.write_out(safe)?
+}
+
+// The first token comes from prompt processing. A one-token reply has
+// no subsequent decode interval, so report its full generation time.
+priv fn turn_stats(count: u64, started: u64, first: u64, finished: u64) -> str {
+    let since = if count > 1 { first } else { started }
+    let measured = if count > 1 { count-1 } else { count }
+    let rate = if finished > since {
+        std.text.fmt_f64_fixed(measured.to_f64()*1.0e9/(finished-since).to_f64(), 1)
+    } else { "n/a" }
+    "$count tok / $rate tok/s"
+}
+
+priv fn turn_footer(stats: str, terminal: bool, dim: bool) -> str {
+    if !terminal { return stats.clone() }
+    if dim { "\u{1b}[2m  └ $stats\u{1b}[0m" } else { "  └ $stats" }
+}
+
+priv fn chat(args: Cli, net: Network, tok: Tokenizer)
+    needs { std.sys.Stdio, std.sys.Clock, std.sys.Env, Backend } fails { std.sys.IoError, std.io.TooLong, std.Malformed, ModelError } {
+    let interactive = std.sys.Stdio.is_tty(0)
+    let terminal = std.sys.Stdio.is_tty(1)
+    let footer_terminal = std.sys.Stdio.is_tty(2)
+    let dim = footer_terminal && (std.sys.Env.var("NO_COLOR") ?? "").is_empty() &&
+        (std.sys.Env.var("TERM") ?? "") != "dumb" && (std.sys.Env.var("CLICOLOR") ?? "") != "0"
+    if interactive { std.sys.Stdio.eprintln(CHAT_HELP) }
+    let input = std.io.StdinLineReader.new(std.io.Options {})
+    let turns: Vec<Turn> = []
+    let out = std.bytes.Bytes.new()
+    while read_message(mut input, mut turns, interactive)? is .Some(message) {
+        turns.push(Turn { role: "user", content: move message })
+        let ids = prompt_tokens(tok, net.config.arch, turns)
+        let opts = Options { format: .Text }
+        if !fit_context(mut opts, ids.len(), args.context.to_u64()) {
+            turns.truncate(turns.len()-1)
+            std.sys.Stdio.eprintln("No room for a reply in the ${args.context}-token context. Shorten your message or use /clear.")
+            continue
+        }
+        let job = new_job(args, net.config, opts, move ids, 0, std.sys.Clock.wall().ns)
+        if interactive { std.sys.Stdio.write_err_bytes("Assistant › ")? }
+        let started = std.sys.Clock.now()
+        let first = started
+        loop {
+            out.clear()
+            let before = job.generation.count
+            let step = progress(net, tok, mut job, mut out)
+            if before == 0 && job.generation.count > 0 { first = std.sys.Clock.now() }
+            write_reply(out, terminal)?
+            if step == .Done { break }
+        }
+        let finished = std.sys.Clock.now()
+        std.sys.Stdio.write_out("\n")?
+        if job.generation.response.status == "failed" { fail bad_model("Model inference failed.") }
+        if job.generation.response.status == "incomplete" {
+            std.sys.Stdio.eprintln("Reply stopped at the ${opts.max_output_tokens}-token limit.")
+        }
+        let stats = turn_stats(job.generation.count, started, first, finished)
+        std.sys.Stdio.eprintln(turn_footer(stats, footer_terminal, dim))
+        if interactive && footer_terminal { std.sys.Stdio.eprintln("") }
+        turns.push(Turn { role: "assistant", content: move job.generation.text })
+    }
+}

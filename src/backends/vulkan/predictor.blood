@@ -22,6 +22,7 @@ priv fn cache_predictor(mut g: Device, cfg: Decoder, embed: Matrix, p: Predictor
     params.write_at(SEQUENCES, pos.to_u32())
     params.write_at(SEQUENCES+2, if g.grouped { slot.to_u32() } else { 0 })
     params.write_at(SEQUENCES+3, GPU_BATCH.to_u32())
+    if g.sealkv { params.write_at(PROMPT_LENGTHS, (pos+GPU_BATCH).to_u32()) }
     // The following input norm reuses this space for residuals.
     for i in 0..GPU_BATCH { params.write_at(RESIDUAL+i, next[i].to_u32()) }
     let norms = g.params.ptr+4*(RESIDUAL+GPU_BATCH)
@@ -38,6 +39,7 @@ priv fn cache_predictor(mut g: Device, cfg: Decoder, embed: Matrix, p: Predictor
     dispatch(g, cmd, "input", set, GPU_BATCH, 1)?
     record_matrix(g, cmd, b.proj, GPU_BATCH)?
     dispatch(g, cmd, "key", set, cfg.full.kv_heads, GPU_BATCH)?
+    if g.sealkv { record_seal(g, cmd, cfg.full, set, GPU_BATCH, 1)? }
     if !submit(g, end_commands(cmd)?) { fail bad_model("Vulkan predictor prefill failed") }
     true
 }

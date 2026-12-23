@@ -1,0 +1,88 @@
+namespace bloody_tokens
+
+// SealKV K4V4, https://arxiv.org/abs/2612.02036, appendices F and H.
+// Lengths are tokens and buffer offsets are 32-bit words. A larger head
+// uses independent 128-channel transforms and trellises.
+priv const SEAL_WIDTH: u64 = 128
+priv const SEAL_BLOCK: u64 = 16
+priv const SEAL_PREFIX: u64 = 128
+priv const SEAL_TAIL: u64 = 256
+priv const SEAL_STAGE: u64 = 32
+// A prefix can end in the previous tile when the last prompt chunk
+// is shorter than the chat template's eight-token replay margin.
+priv const SEAL_PROMPT_RING: u64 = GPU_BATCH+SEAL_TAIL+SEAL_BLOCK
+priv const SEAL_REPLY_RING: u64 = SEAL_TAIL+SEAL_STAGE
+priv const SEAL_TABLE: u64 = 1024
+priv const SEAL_WARPS: u64 = 4
+priv const PROMPT_LENGTHS: u64 = 12
+
+// Per 16 rows of K or V, 256 code words, 16 mean words, one rounded
+// mean scale, eight pairs of BF16 residual scales and one alignment word.
+priv const SEAL_CODES: u64 = SEAL_BLOCK*SEAL_WIDTH/8
+priv const SEAL_MEAN_SCALE: u64 = SEAL_CODES+SEAL_WIDTH/8
+priv const SEAL_SCALES: u64 = SEAL_MEAN_SCALE+1
+priv const SEAL_RECORD: u64 = SEAL_SCALES+SEAL_BLOCK/2+1
+
+priv fn sealed_rows(n: u64) -> u64 {
+    let frame = (n+SEAL_STAGE-1)/SEAL_STAGE*SEAL_STAGE
+    let protected = SEAL_PREFIX+SEAL_TAIL
+    std.num.max(frame, protected)-protected
+}
+
+priv fn seal_words(f: FullSpec, rows: u64) -> u64 {
+    rows/SEAL_BLOCK*(2*full_kv(f)/SEAL_WIDTH)*SEAL_RECORD
+}
+
+@derive(Copy)
+priv struct SealLayout {
+    table: u64 = 0,
+    dense: u64 = 0,
+    dense_stride: u64 = 0,
+    reply: u64 = 0,
+    packed: u64 = 0,
+    packed_stride: u64 = 0,
+}
+
+priv fn seal_layout(hidden: u64, f: FullSpec, context: u64, slots: u64) -> SealLayout {
+    let table = kv_offset(hidden, f)
+    let dense = table+SEAL_TABLE
+    // A resumed flash tile may need the entire original 1024-row chunk
+    // plus its incoming tail, even after an arbitrarily long generation.
+    let reply = std.num.min(context, SEAL_PREFIX+SEAL_PROMPT_RING)
+    let tail = std.num.min(std.num.max(context, SEAL_PREFIX)-SEAL_PREFIX, SEAL_REPLY_RING)
+    let dense_stride = (reply+tail)*full_kv(f)
+    SealLayout { table, dense, dense_stride, reply, packed: dense+slots*dense_stride,
+        packed_stride: seal_words(f, sealed_rows(context)) }
+}
+
+priv fn seal_supported(c: Decoder) -> bool {
+    let f = c.full
+    c.experts.count == 0 && f.index.budget == 0 && (f.dim == 128 || f.dim == 256) && f.kv_heads > 0
+}
+
+// Fold the 10-bit CPTC permutation into the 64 E2M5-rounded Gaussian
+// conditional means. The expanded table matches the authors' L=10 BF16
+// codebook (Dao-AILab/sealkv-kv-quant-inference, b14f5c5).
+priv const SEAL_CENTROIDS: [f32; 64] = [
+    -6.75, -6.0, -5.625, -5.375, -5.125, -4.875, -4.75, -4.625,
+    -4.5, -4.375, -4.25, -4.125, -3.9375, -3.8125, -3.75, -3.625,
+    -3.5, -3.4375, -3.3125, -3.25, -3.1875, -3.0625, -3.0, -2.875,
+    -2.8125, -2.75, -2.6875, -2.625, -2.5, -2.4375, -2.375, -2.3125,
+    -2.25, -2.125, -2.0625, -2.0, -1.90625, -1.84375, -1.78125, -1.6875,
+    -1.625, -1.5625, -1.46875, -1.40625, -1.34375, -1.28125, -1.21875, -1.125,
+    -1.0625, -1.0, -0.9375, -0.875, -0.78125, -0.71875, -0.65625, -0.59375,
+    -0.5, -0.4375, -0.375, -0.3125, -0.21875, -0.15625, -0.0625, 0.0,
+]
+
+priv fn seal_code(w: u64) -> f32 {
+    let h = ((231*w >> 4) & 63) + ((312*w >> 4) & 63)
+    if h < 64 { SEAL_CENTROIDS[h] } else { -SEAL_CENTROIDS[126-h] }
+}
+
+priv fn record_seal(g: Device, cmd: u64, f: FullSpec, set: u64, width: u64, sequences: u64) needs { Vk } fails { ModelError } {
+    // A single append can cross a 32-row frame, even during verification.
+    let rows = (width+SEAL_STAGE-1)/SEAL_STAGE*SEAL_STAGE
+    let strips = sequences*2*full_kv(f)/SEAL_WIDTH
+    dispatch(g, cmd, "seal_mean", set, rows/SEAL_BLOCK, strips)?
+    dispatch(g, cmd, "seal_encode", set, rows/2, strips)?
+}

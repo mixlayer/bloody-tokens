@@ -65,6 +65,8 @@ priv fn acquire_slot(mut pool: Requests, mut job: Job, slots: u64) -> bool {
             job.predictor_filled = best
         }
     }
+    job.cache.prompt_len = job.prompt.len()
+    job.predictor.prompt_len = job.prompt.len()
     true
 }
 

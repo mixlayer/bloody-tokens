@@ -74,20 +74,30 @@ priv fn configure_kernels(mut g: Device, c: Decoder) needs { Vk, std.Unsafe } fa
             install(mut g, "index_score", index_score_shader(h, c.full, c.epsilon, paged))?
             install(mut g, "index_select", index_select_shader(c.full))?
         }
-        install(mut g, "query", rotary_shader(h, c.full, c.epsilon, false))?
-        install(mut g, "key", rotary_kernel(h, c.full, c.epsilon, true, false, paged))?
-        if g.flash {
-            install(mut g, "flash_q", rotary_kernel(h, c.full, c.epsilon, false, true, false))?
-            install(mut g, "flash_kv", flash_kv_shader(h, c.full, g.group_context, paged))?
-            install(mut g, "flash", flash_shader(c.full, g.group_context))?
-            install(mut g, "flash_out", flash_out_shader(c.full))?
+        let seal = g.seal
+        let rotated = g.sealkv
+        if rotated {
+            install(mut g, "seal_mean", seal_mean_shader(seal, c.full, paged))?
+            install(mut g, "seal_encode", seal_encode_shader(seal, c.full, paged))?
         }
-        install(mut g, "attention", attention_kernel(h, c.full, PARTS, 1, false, paged))?
-        install(mut g, "merge", merge_shader(c.full, PARTS))?
+        install(mut g, "query", rotary_kernel(h, c.full, c.epsilon, false, false, false, seal))?
+        install(mut g, "key", rotary_kernel(h, c.full, c.epsilon, true, false, paged, seal))?
+        if g.flash {
+            install(mut g, "flash_q", rotary_kernel(h, c.full, c.epsilon, false, true, false, seal))?
+            install(mut g, "flash_kv", flash_kv_shader(h, c.full, g.group_context, paged, seal))?
+            install(mut g, "flash", flash_shader(c.full, g.group_context))?
+            install(mut g, "flash_out", flash_out_shader(c.full, rotated))?
+        }
+        install(mut g, "attention", attention_kernel(h, c.full, PARTS, 1, false, paged, seal))?
+        install(mut g, "merge", merge_shader(c.full, PARTS, rotated))?
         let heads = attention_heads(c.full)
+        if rotated {
+            install(mut g, "seal_attention", attention_kernel(h, c.full, SEAL_PARTS, heads, true, paged, seal))?
+            install(mut g, "seal_merge", merge_shader(c.full, SEAL_PARTS, true))?
+        }
         if heads > 1 {
-            install(mut g, "grouped_attention", attention_kernel(h, c.full, PREFILL_PARTS, heads, g.shuffle, paged))?
-            install(mut g, "grouped_merge", merge_shader(c.full, PREFILL_PARTS))?
+            install(mut g, "grouped_attention", attention_kernel(h, c.full, PREFILL_PARTS, heads, g.shuffle, paged, seal))?
+            install(mut g, "grouped_merge", merge_shader(c.full, PREFILL_PARTS, rotated))?
         }
     }
     if c.layers.contains(.Delta) {
@@ -288,7 +298,10 @@ priv fn bind_gpu_block(mut g: Device, c: Decoder, mut b: Block) needs { Vk, std.
                 push_weights(mut data, index.query)
                 push_weights(mut data, index.key)
             }
-            kv_offset(c.hidden, c.full) + g.context*cache_width(c.full)*slots
+            if g.sealkv {
+                for w in 0..SEAL_TABLE { data.push_u32_le(seal_code(w).to_bits()) }
+                g.seal.packed + g.seal.packed_stride*slots
+            } else { kv_offset(c.hidden, c.full) + g.context*cache_width(c.full)*slots }
         },
         .Delta { conv, decay, bias, norm } => {
             let d = c.delta
@@ -373,21 +386,27 @@ priv fn record_stack(g: Device, c: Decoder, stack: Stack, slot: u64, width: u64,
                 let flash = g.flash && wide
                 dispatch(g, cmd, if flash { "flash_q" } else { "query" }, set, f.heads, n)?
                 dispatch(g, cmd, "key", set, f.kv_heads, n)?
+                if g.sealkv { record_seal(g, cmd, f, set, width, sequences)? }
                 if f.index.budget > 0 && g.context >= f.index.budget+f.index.ratio {
                     dispatch(g, cmd, "index_compress", set, 1, n)?
                     dispatch(g, cmd, "index_score", set, INDEX_WORKERS, n)?
                     dispatch(g, cmd, "index_select", set, 1, n)?
                 }
                 let heads = attention_heads(f)
+                let warps = if g.sealkv { SEAL_WARPS } else { 1 }
                 if flash {
-                    dispatch(g, cmd, "flash_kv", set, GPU_BATCH, sequences*f.kv_heads)?
+                    dispatch(g, cmd, "flash_kv", set, GPU_BATCH/warps, sequences*f.kv_heads)?
                     dispatch(g, cmd, "flash", set, n/16*(f.heads/f.kv_heads)/flash_warps(f), f.kv_heads)?
                     dispatch(g, cmd, "flash_out", set, f.heads, n)?
+                } else if g.sealkv && n <= 8 {
+                    let jobs = f.heads*SEAL_PARTS/heads/warps
+                    dispatch(g, cmd, "seal_attention", set, if heads == 1 { jobs } else { n }, if heads == 1 { n } else { jobs })?
+                    dispatch(g, cmd, "seal_merge", set, f.heads, n)?
                 } else if n >= 128 && heads > 1 {
-                    dispatch(g, cmd, "grouped_attention", set, n, f.heads*PREFILL_PARTS/heads)?
+                    dispatch(g, cmd, "grouped_attention", set, n, f.heads*PREFILL_PARTS/heads/warps)?
                     dispatch(g, cmd, "grouped_merge", set, f.heads, n)?
                 } else {
-                    dispatch(g, cmd, "attention", set, f.heads*PARTS, n)?
+                    dispatch(g, cmd, "attention", set, f.heads*PARTS/warps, n)?
                     dispatch(g, cmd, "merge", set, f.heads, n)?
                 }
             },

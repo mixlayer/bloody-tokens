@@ -4,6 +4,9 @@ namespace bloody_tokens
 // keeps only (peak, mass, weighted values), independent of context length.
 priv const PARTS: u64 = 16
 priv const PREFILL_PARTS: u64 = 4
+// Reuse a decoded row across grouped queries. The extra partitions
+// keep enough subgroups active even on single-token predictor passes.
+priv const SEAL_PARTS: u64 = 128
 
 priv fn attention_heads(f: FullSpec) -> u64 {
     if f.kv_heads == 0 { return 1 }
@@ -52,14 +55,15 @@ priv fn normalize_rotate(mut s: Spirv, f: FullSpec, hidden: u64, eps: f32, pos: 
     }
 }
 
-// Q and K use their own RMSNorm. The key pass also appends the unmodified
-// values. Text has one position for all rotary axes.
+// Q and K use their own RMSNorm. The key pass also appends the values.
+// Text has one position for all rotary axes.
 priv fn rotary_shader(hidden: u64, f: FullSpec, eps: f32, key: bool) -> Vec<u32> {
     rotary_kernel(hidden, f, eps, key, false, false)
 }
 
-priv fn rotary_kernel(hidden: u64, f: FullSpec, eps: f32, key: bool, tiled: bool, paged: bool) -> Vec<u32> {
-    let s = storage_shader(ShaderOptions { paged })
+priv fn rotary_kernel(hidden: u64, f: FullSpec, eps: f32, key: bool, tiled: bool, paged: bool, seal: SealLayout = SealLayout {}) -> Vec<u32> {
+    let rotated = seal.table != 0
+    let s = storage_shader(ShaderOptions { paged: paged && !rotated, shuffle: rotated })
     let stride = s.param(1)
     let seq = s.sequence(s.quot(s.y, stride))
     let row_in_seq = s.rem(s.y, stride)
@@ -70,8 +74,8 @@ priv fn rotary_kernel(hidden: u64, f: FullSpec, eps: f32, key: bool, tiled: bool
     let at = if key { s.offset(s.index(s.x, d, row), f.heads*full_stride(f)) }
         else { s.index(s.x, full_stride(f), row) }
     let components = kv_vector_width(f)
-    let cache = if key { cache_row(mut s, hidden, f, seq.slot, pos, false) } else { CacheRow {} }
-    let dest = if key {
+    let cache = if key && !rotated { cache_row(mut s, hidden, f, seq.slot, pos, false) } else { CacheRow {} }
+    let dest = if key && !rotated {
         let col = s.index(s.x, 2*d, s.times(s.lane, s.u(components)))
         s.plus(cache.offset, col)
     } else { at }
@@ -79,6 +83,15 @@ priv fn rotary_kernel(hidden: u64, f: FullSpec, eps: f32, key: bool, tiled: bool
     let values: Vec<u32> = []
     for j in 0..d/32 { values.push(s.read(OUTPUT, s.offset(at, j*32))) }
     normalize_rotate(mut s, f, hidden, eps, pos, weight, mut values)
+    if rotated {
+        seal_rotate(mut s, mut values, false)
+        if key {
+            let prompt = s.uint_at(s.offset(s.quot(s.y, stride), PROMPT_LENGTHS))
+            seal_append(mut s, seal, f, seq.slot, prompt, pos, at, values)
+            s.join(active)
+            return finish_shader(mut s)
+        }
+    }
     if key && f.index.budget > 0 {
         let first = s.when(s.eq(s.x, s.u(0)))
         let keys = cache_row(mut s, hidden, f, seq.slot, pos, true)
@@ -116,12 +129,16 @@ priv fn attention_shader(hidden: u64, f: FullSpec) -> Vec<u32> {
 
 // Query heads in the same group share a key and value. On long prompts
 // compute multiple online softmaxes for each load of the KV cache.
-priv fn attention_kernel(hidden: u64, f: FullSpec, parts: u64, heads: u64, shuffle: bool, paged: bool) -> Vec<u32> {
+priv fn attention_kernel(hidden: u64, f: FullSpec, parts: u64, heads: u64, shuffle: bool, paged: bool, seal: SealLayout = SealLayout {}) -> Vec<u32> {
     let components = kv_vector_width(f)
-    let s = storage_shader(ShaderOptions { shuffle, paged, vector_buffer: if components == 4 { STATE } else { 0 } })
+    let rotated = seal.table != 0
+    let s = storage_shader(ShaderOptions { shuffle: shuffle || rotated, paged,
+        warps: if rotated { SEAL_WARPS } else { 1 }, shared_words: if rotated { SEAL_TABLE } else { 0 },
+        vector_buffer: if components == 4 && !rotated { STATE } else { 0 } })
     let d = f.dim
     let row = if heads == 1 { s.y } else { s.x }
     let job = if heads == 1 { s.x } else { s.y }
+    if rotated { job = seal_stage(mut s, seal, job) }
     let head = s.times(s.quot(job, s.u(parts)), s.u(heads))
     let part = s.rem(job, s.u(parts))
     let group = s.quot(head, s.u(f.heads/f.kv_heads))
@@ -149,13 +166,23 @@ priv fn attention_kernel(hidden: u64, f: FullSpec, parts: u64, heads: u64, shuff
         let cap = s.offset(s.rem(length, s.u(f.index.ratio)), f.index.budget)
         s.pick(s.lt(length, cap), length, cap)
     }
+    let prompt = if rotated { s.uint_at(s.offset(s.quot(row, stride), PROMPT_LENGTHS)) } else { 0 }
+    let end = if rotated {
+        // Match flash prefill for narrow chunks too. Only decode advances
+        // the compressed reader one stage at a time within a chunk.
+        let chunk = s.times(s.quot(seq.pos, s.u(GPU_BATCH)), s.u(GPU_BATCH))
+        seal_end(mut s, s.pick(s.lt(seq.pos, prompt), chunk, length))
+    } else { 0 }
     let lp = s.begin_loop(part, count)
     let token = indexed_key(mut s, f, row, length, lp.index)
-    let cache = cache_row(mut s, hidden, f, seq.slot, token, false)
-    let kv = s.plus(cache.offset, key)
+    let cache = if rotated { CacheRow {} } else { cache_row(mut s, hidden, f, seq.slot, token, false) }
+    let kv = if rotated { 0 } else { s.plus(cache.offset, key) }
     let k: Vec<u32> = []
     let v: Vec<u32> = []
-    if components == 4 {
+    if rotated {
+        let values = seal_load(mut s, seal, f, seq.slot, prompt, token, group, end)
+        for i in 0..span { k.push(values[i]); v.push(values[span+i]) }
+    } else if components == 4 {
         let start = s.quot(kv, s.u(4))
         for j in 0..span/4 {
             let ks = cache_read(mut s, cache, s.offset(start, j*32))
@@ -204,17 +231,56 @@ priv fn attention_kernel(hidden: u64, f: FullSpec, parts: u64, heads: u64, shuff
     finish_shader(mut s)
 }
 
-priv fn merge_shader(f: FullSpec, parts: u64) -> Vec<u32> {
-    let s = compute_shader()
+priv fn merge_shader(f: FullSpec, parts: u64, rotated: bool = false) -> Vec<u32> {
+    let warps = std.num.max(1, parts/PARTS)
+    let words = if warps > 1 { warps*(f.dim+2) } else { 0 }
+    let s = storage_shader(ShaderOptions { shuffle: rotated, warps, shared_words: words })
     let d = f.dim
     let index = s.index(s.y, f.heads, s.x)
     let base = s.index(index, partial_stride(f, parts), s.u(partial_offset(f)))
     let gate = s.index(s.y, full_rows(f), s.index(s.x, full_stride(f), s.lane))
     let out = s.index(index, d, s.lane)
+    let first: u32 = 0
+    if warps > 1 {
+        let warp = s.value(61, 3, [42])
+        let start = s.index(warp, partial_stride(f, PARTS), base)
+        let result = merge_parts(mut s, d, start, PARTS, false)
+        let dst = s.times(warp, s.u(d+2))
+        let leader = s.leader()
+        for i in 0..2 {
+            s.put(shared_word(mut s, s.offset(dst, i)), s.value(124, 3, [result[i]]))
+        }
+        s.join(leader)
+        for j in 0..d/32 {
+            let at = s.offset(s.plus(dst, s.lane), 2+j*32)
+            s.put(shared_word(mut s, at), s.value(124, 3, [result[2+j]]))
+        }
+        sync_group(mut s)
+        first = s.when(s.eq(warp, s.u(0)))
+    }
+    let result = if warps > 1 { merge_parts(mut s, d, s.u(0), warps, true) }
+        else { merge_parts(mut s, d, base, parts, false) }
+    let acc: Vec<u32> = []
+    for j in 0..d/32 { acc.push(result[j+2]) }
+    if rotated { seal_rotate(mut s, mut acc, true) }
+    for j in 0..d/32 {
+        let v = s.divide(acc[j], result[1])
+        if f.gated { v = s.mul(v, s.sigmoid(s.read(OUTPUT, s.offset(gate, d+j*32)))) }
+        s.write(INPUT, s.offset(out, j*32), v)
+    }
+    if warps > 1 { s.join(first) }
+    finish_shader(mut s)
+}
+
+priv fn read_partial(mut s: Spirv, at: u32, shared: bool) -> u32 {
+    if shared { s.value(124, 4, [s.getu(shared_word(mut s, at))]) } else { s.read(OUTPUT, at) }
+}
+
+priv fn merge_parts(mut s: Spirv, d: u64, base: u32, parts: u64, shared: bool) -> Vec<u32> {
     let peak = s.f(-1.0e30)
     let peaks: Vec<u32> = []
     for p in 0..parts {
-        let local = s.read(OUTPUT, s.offset(base, p*(d+2)))
+        let local = read_partial(mut s, s.offset(base, p*(d+2)), shared)
         peaks.push(local)
         peak = s.maxf(local, peak)
     }
@@ -224,17 +290,14 @@ priv fn merge_shader(f: FullSpec, parts: u64) -> Vec<u32> {
     for p in 0..parts {
         let scale = s.exp(s.sub(peaks[p], peak))
         let at = s.offset(base, p*(d+2))
-        mass = s.add(mass, s.mul(scale, s.read(OUTPUT, s.offset(at, 1))))
+        mass = s.add(mass, s.mul(scale, read_partial(mut s, s.offset(at, 1), shared)))
         let lane = s.plus(at, s.lane)
         for j in 0..d/32 {
-            let partial = s.read(OUTPUT, s.offset(lane, 2+j*32))
+            let partial = read_partial(mut s, s.offset(lane, 2+j*32), shared)
             acc[j] = s.add(acc[j], s.mul(scale, partial))
         }
     }
-    for j in 0..d/32 {
-        let v = s.divide(acc[j], mass)
-        if f.gated { v = s.mul(v, s.sigmoid(s.read(OUTPUT, s.offset(gate, d+j*32)))) }
-        s.write(INPUT, s.offset(out, j*32), v)
-    }
-    finish_shader(mut s)
+    let result = [peak, mass]
+    for v in acc { result.push(v) }
+    result
 }

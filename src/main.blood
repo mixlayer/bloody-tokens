@@ -12,6 +12,7 @@ priv struct Cli {
     @cli.Command(help: "Keep the original vocabulary projection for GPU draft proposals") full_draft_head: bool,
     @cli.Command(default: "3", help: "GPU draft steps per single request (1 or 3)") mtp_steps: u32,
     @cli.Command(help: "Disable verified multi-token prediction") no_mtp: bool,
+    @cli.Command(default: "fp32", help: "Attention cache format, fp32 or sealkv4 (lossy 4-bit NVIDIA GPU cache)") kv_cache: str,
     @cli.Command(help: "Process the entire prompt every turn and retain no reusable prefix") no_prefix_cache: bool,
     @cli.Command(default: "20", help: "CPU inference threads") threads: u32,
 }
@@ -67,6 +68,14 @@ pub fn main() -> u8 needs { std.sys.Host } {
         std.sys.Stdio.eprintln("--device must be cpu or gpu")
         return 2
     }
+    if args.kv_cache != "fp32" && args.kv_cache != "sealkv4" {
+        std.sys.Stdio.eprintln("--kv-cache must be fp32 or sealkv4")
+        return 2
+    }
+    if args.device == "cpu" && args.kv_cache == "sealkv4" {
+        std.sys.Stdio.eprintln("--kv-cache sealkv4 requires --device gpu")
+        return 2
+    }
     let cfg = try { checkpoint_config(args.model)? } catch {
         ModelError { message } => { std.sys.Stdio.eprintln(message); return 1 },
     }
@@ -82,7 +91,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
     } else {
         provide { std.Unsafe } {
             provide { Vk, VkExtension } {
-                let gpu = Device { compact: !args.full_draft_head, reuse: !args.no_prefix_cache }
+                let gpu = Device { compact: !args.full_draft_head, reuse: !args.no_prefix_cache, sealkv: args.kv_cache == "sealkv4" }
                 let slots = if args.serve.is_some() { args.parallel.to_u64() } else { 1 }
                 try { open_gpu(mut gpu, cfg, cfg.max_positions, slots)? } catch {
                     ModelError { message } => {

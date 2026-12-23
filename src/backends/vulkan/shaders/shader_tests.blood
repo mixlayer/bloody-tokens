@@ -53,6 +53,21 @@ test "Vulkan shader generation" {
         verify_shader("gate", delta_gate_shader(2560, d, 1.0e-6, false))?
         verify_shader("gate_pack", delta_gate_shader(2560, d, 1.0e-6, true))?
         let f = FullSpec { heads: 16, kv_heads: 4, dim: 256, rotary: 64, theta: 1.0e7, gated: true }
+        let layout = seal_layout(2560, f, 262144, 1)
+        verify_shader("seal_q", rotary_kernel(2560, f, 1.0e-6, false, false, false, layout))?
+        verify_shader("seal_q_tile", rotary_kernel(2560, f, 1.0e-6, false, true, false, layout))?
+        verify_shader("seal_key", rotary_kernel(2560, f, 1.0e-6, true, false, false, layout))?
+        verify_shader("seal_merge", merge_shader(f, PARTS, true))?
+        verify_shader("seal_merge_many", merge_shader(f, SEAL_PARTS, true))?
+        verify_shader("seal_decode", attention_kernel(2560, f, SEAL_PARTS, 4, true, true, layout))?
+        verify_shader("seal_out", flash_out_shader(f, true))?
+        for paged in [true, false] {
+            verify_shader("seal_mean_$paged", seal_mean_shader(layout, f, paged))?
+            verify_shader("seal_encode_$paged", seal_encode_shader(layout, f, paged))?
+            verify_shader("seal_attn_$paged", attention_kernel(2560, f, PARTS, 1, false, paged, layout))?
+            verify_shader("seal_group_$paged", attention_kernel(2560, f, PREFILL_PARTS, 4, true, paged, layout))?
+            verify_shader("seal_flash_$paged", flash_kv_shader(2560, f, 262144, paged, layout))?
+        }
         verify_shader("fragments", fragment_probe_shader())?
         verify_shader("flash_q", rotary_kernel(2560, f, 1.0e-6, false, true, false))?
         verify_shader("flash_kv", flash_kv_shader(2560, f, 8192, false))?

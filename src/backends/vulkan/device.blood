@@ -17,6 +17,8 @@ priv struct Device {
     flash: bool = false,
     block_delta: bool = false,
     reuse: bool = true,
+    sealkv: bool = false,
+    seal: SealLayout = SealLayout {},
     prefix_base: u64 = 0,
     fused_swiglu: bool = false,
     compact: bool = true,
@@ -156,6 +158,9 @@ priv fn gpu_pipeline(g: Device, code: [u32]) -> u64 needs { Vk, std.Unsafe } fai
 
 priv fn open_gpu(mut g: Device, cfg: Decoder, context: u64, slots: u64) needs { Vk, VkExtension, std.Unsafe } fails { ModelError } {
     validate_gpu(cfg)?
+    if g.sealkv && !seal_supported(cfg) {
+        fail bad_model("SealKV requires dense attention with 128- or 256-channel heads and no indexer")
+    }
     g.scratch = Vk.alloc(65536)
     if g.scratch == 0 { fail bad_model("Cannot allocate Vulkan scratch space") }
     let p = g.scratch
@@ -185,6 +190,7 @@ priv fn open_gpu(mut g: Device, cfg: Decoder, context: u64, slots: u64) needs { 
         }
     }
     if physical == 0 { fail bad_model("No suitable NVIDIA Vulkan 1.1 device with 32-lane subgroup arithmetic and sufficient storage range") }
+    if g.sealkv && !g.shuffle { fail bad_model("SealKV requires Vulkan subgroup shuffle support") }
     count = 64
     Vk.families(physical, mut count, mut info.view_of_mut())
     let family: u64 = 0
@@ -209,7 +215,13 @@ priv fn open_gpu(mut g: Device, cfg: Decoder, context: u64, slots: u64) needs { 
     g.slots = slots
     if cfg.layers.contains(.Delta) && delta_rows(cfg.delta)%16 != 0 { g.tiles = false }
     let kv = kv_offset(cfg.hidden, cfg.full) + context*cache_width(cfg.full)*slots
-    if g.pages.address_fn == 0 && (kv_offset(cfg.hidden, cfg.full)+context*cache_width(cfg.full))*4 > g.max_range {
+    let single = kv_offset(cfg.hidden, cfg.full)+context*cache_width(cfg.full)
+    if g.sealkv {
+        let layout = seal_layout(cfg.hidden, cfg.full, context, slots)
+        kv = layout.packed+slots*layout.packed_stride
+        single = layout.dense+layout.dense_stride+layout.packed_stride
+    }
+    if g.pages.address_fn == 0 && single*4 > g.max_range {
         fail bad_model("This context requires Vulkan buffer device addresses. Reduce --context on this device.")
     }
     let cache = if cfg.layers.contains(.Delta) {
@@ -218,6 +230,12 @@ priv fn open_gpu(mut g: Device, cfg: Decoder, context: u64, slots: u64) needs { 
     } else { 0 }
     let paged = g.pages.address_fn != 0
     g.grouped = slots > 1 && (paged || kv*4 <= g.max_range) && cache*4 <= g.max_range
+    if g.sealkv {
+        g.seal = seal_layout(cfg.hidden, cfg.full, context, if g.grouped { slots } else { 1 })
+        if paged && (g.seal.packed+4*slots*page_count(context))*4 > g.max_range {
+            fail bad_model("SealKV ring buffers exceed the Vulkan storage range. Reduce --parallel.")
+        }
+    }
     g.group_context = context
     let widest = std.num.max(cfg.intermediate, std.num.max(cfg.hidden*2, std.num.max(full_width(cfg.full), delta_width(cfg.delta))))
     let work = std.num.max(full_scratch(cfg.full), std.num.max(GPU_BATCH*delta_rows(cfg.delta), 2*GPU_BATCH*cfg.intermediate))

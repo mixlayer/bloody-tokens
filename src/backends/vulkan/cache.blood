@@ -18,11 +18,12 @@ priv fn bind_cache(mut g: Device, data: [u8], slots: u64) -> u64 needs { Vk, std
     // Each address occupies a vec4, so scalar and vector shaders can both
     // access the table using the same binding as the normalization weights.
     let stride = page_count(g.context)*16
-    let size = data.len()+slots*stride
+    let base = if g.sealkv { 4*g.seal.packed } else { data.len() }
+    let size = base+slots*stride
     let table = allocate_buffer(g, size, 32, [7, 6])?
     g.buffers.push(table)
     let _ = Vk.upload(table.ptr, data, data.len())
-    for i in 0..slots { g.pages.tables.push(table.ptr+data.len()+i*stride) }
+    for i in 0..slots { g.pages.tables.push(table.ptr+base+i*stride) }
     storage_set(g, table, size)?
 }
 
@@ -30,8 +31,9 @@ priv fn ensure_cache(mut g: Device, f: FullSpec, slot: u64, end: u64)
     needs { Vk, VkExtension, std.Unsafe } fails { ModelError } {
     if g.pages.address_fn == 0 || g.pages.tables.is_empty() { return }
     let layers = g.pages.tables.len()/g.slots
-    let bytes = KV_PAGE*cache_width(f)*4
-    while g.pages.counts[slot] < page_count(end) {
+    let bytes = if g.sealkv { seal_words(f, KV_PAGE)*4 } else { KV_PAGE*cache_width(f)*4 }
+    let tokens = if g.sealkv { sealed_rows(end) } else { end }
+    while g.pages.counts[slot] < page_count(tokens) {
         let page = g.pages.counts[slot]
         // Group layers into allocations, staying below the device's
         // per-buffer limit even for models with many full-attention layers.

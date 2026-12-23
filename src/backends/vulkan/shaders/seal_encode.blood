@@ -1,0 +1,222 @@
+namespace bloody_tokens
+
+@derive(Copy)
+priv struct SealWork {
+    active: u32, token: u32, dense: u32, record: CacheRow,
+}
+
+// Both subgroups in an encoder workgroup must take the same branch at
+// the barriers. Stages, mean blocks and adjacent row pairs always align.
+priv fn seal_work(mut s: Spirv, layout: SealLayout, f: FullSpec, width: u64, warp: u32) -> SealWork {
+    let strips = 2*full_kv(f)/SEAL_WIDTH
+    let id = s.quot(s.y, s.u(strips))
+    let seq = s.sequence(id)
+    let first = s.index(s.x, width, seal_end(mut s, seq.pos))
+    let end = seal_end(mut s, s.plus(seq.pos, seq.count))
+    let active = s.when(s.lt(first, end))
+    let token = s.plus(first, warp)
+    let strip = s.rem(s.y, s.u(strips))
+    let prompt = s.uint_at(s.offset(id, PROMPT_LENGTHS))
+    let dense = seal_dense_at(mut s, layout, f, seq.slot, prompt, token, strip)
+    let record = seal_record(mut s, layout, f, seq.slot, token, strip)
+    SealWork { active, token, dense, record }
+}
+
+// One subgroup computes a channel-wise mean over 16 rotated BF16 rows.
+// A block that crosses the prompt/reply split can span both dense rings.
+priv fn seal_mean_shader(layout: SealLayout, f: FullSpec, paged: bool) -> Vec<u32> {
+    let s = storage_shader(ShaderOptions { shuffle: true, paged })
+    let work = seal_work(mut s, layout, f, SEAL_BLOCK, s.u(0))
+    let strips = 2*full_kv(f)/SEAL_WIDTH
+    let id = s.quot(s.y, s.u(strips))
+    let slot = s.sequence(id).slot
+    let prompt = s.uint_at(s.offset(id, PROMPT_LENGTHS))
+    let strip = s.rem(s.y, s.u(strips))
+    let sums: Vec<u32> = []
+    for t in 0..SEAL_BLOCK {
+        let at = seal_dense_at(mut s, layout, f, slot, prompt, s.offset(work.token, t), strip)
+        let v = seal_dense_read(mut s, at)
+        for x in v { sums.push(x) }
+    }
+    let rows = SEAL_BLOCK
+    while rows > 1 {
+        rows /= 2
+        for i in 0..4*rows { sums[i] = s.add(sums[i], sums[4*rows+i]) }
+    }
+    let peak = s.f(0.0)
+    for i in 0..4 {
+        sums[i] = s.mul(sums[i], s.f(1.0/16.0))
+        peak = s.maxf(peak, s.math(4, sums[i]))
+    }
+    let scale = seal_bf16(mut s, round_bf16(mut s, s.divide(s.max_group(peak), s.f(7.0))), true)
+    let safe = s.maxf(scale, s.f(1.0e-30))
+    let bits = s.u(0)
+    for j in 0..4 {
+        let rounded = s.add(s.math(2, s.divide(sums[j], safe)), s.f(8.0))
+        let clamped = s.value(12, 4, [20, 43, rounded, s.f(0.0), s.f(15.0)])
+        bits = s.index(s.value(109, 3, [clamped]), 1u64 << (4*j), bits)
+    }
+    let other = s.value(346, 3, [SCOPE_SUBGROUP, bits, s.u(1)])
+    let pair = s.index(other, 65536, bits)
+    let even = s.when(s.eq(s.rem(s.lane, s.u(2)), s.u(0)))
+    let base = work.record.offset
+    let at = s.plus(s.offset(base, SEAL_CODES), s.quot(s.lane, s.u(2)))
+    cache_write(mut s, work.record, at, s.value(124, 4, [pair]))
+    s.join(even)
+    let leader = s.leader()
+    cache_write(mut s, work.record, s.offset(base, SEAL_MEAN_SCALE), scale)
+    s.join(leader)
+    s.join(work.active)
+    finish_shader(mut s)
+}
+
+// State r holds six overlapping bits. Its 16 possible transitions use
+// window r + 64*p and cost[4*p + (r >> 4)]. Map the two states differing
+// in bit 2 to one lane so both destinations share all 16 source shuffles.
+priv fn seal_state(mut s: Spirv) -> u32 {
+    s.index(s.quot(s.lane, s.u(4)), 8, s.rem(s.lane, s.u(4)))
+}
+
+priv fn seal_step(mut s: Spirv, book: [u32], costs: [u32], target: u32) -> u32 {
+    let branch = s.quot(s.lane, s.u(8))
+    let old = [s.getf(costs[0]), s.getf(costs[1])]
+    let prior: Vec<u32> = []
+    for p in 0..16 { prior.push(read_lane(mut s, old[p%2], s.offset(branch, p/2*4))) }
+    let result = s.u(0)
+    for side in 0..2 {
+        let error: Vec<u32> = []
+        let path: Vec<u32> = []
+        for p in 0..16 {
+            let delta = s.sub(target, book[side*16+p])
+            error.push(s.add(prior[p], s.mul(delta, delta)))
+            path.push(s.u(p))
+        }
+        // Balanced reduction. On ties prefer the lower predecessor.
+        let stride: u64 = 1
+        while stride < 16 {
+            for i in 0..16/(2*stride) {
+                let a = i*2*stride
+                let b = a+stride
+                let take = s.value(186, 2, [error[a], error[b]])
+                path[a] = s.pick(take, path[b], path[a])
+                error[a] = s.value(12, 4, [20, 37, error[a], error[b]])
+            }
+            stride *= 2
+        }
+        s.put(costs[side], error[0])
+        result = s.index(path[0], if side == 0 { 1 } else { 16 }, result)
+    }
+    result
+}
+
+// Store 4 columns x 2 states x 4 bits of decisions per lane per step.
+// Two 128-column searches reuse the same 4 KiB of shared memory per row.
+priv fn seal_search(mut s: Spirv, values: [u32], book: [u32], history: u32, start: u32) -> u32 {
+    let state = seal_state(mut s)
+    let costs: Vec<u32> = []
+    for j in 0..2 {
+        let initial = if start == 0 { s.f(0.0) } else {
+            s.pickf(s.eq(s.offset(state, j*4), start), s.f(0.0), s.f(1.0e30))
+        }
+        costs.push(s.local(4, initial))
+    }
+    let lp = s.begin_loop(s.u(0), s.u(32))
+    // First sweep is centered on the wrap. Second sweep runs 127..0
+    // with the wrap state fixed at both ends.
+    let lane = s.rem(s.minus(s.u(if start == 0 { 47 } else { 31 }), lp.index), s.u(32))
+    let word = s.u(0)
+    for i in 0..4 {
+        let target = read_lane(mut s, values[3-i], lane)
+        let byte = seal_step(mut s, book, costs, target)
+        word = s.index(word, 256, byte)
+    }
+    s.put(shared_word(mut s, s.index(lp.index, 32, history)), word)
+    s.end_loop(lp, 1)
+    sync_group(mut s)
+    if start != 0 { return start }
+    let a = s.getf(costs[0])
+    let b = s.getf(costs[1])
+    let lower = s.value(12, 4, [20, 37, a, b])
+    let best = s.max_group(s.sub(s.f(0.0), lower))
+    let tied = s.value(180, 2, [lower, s.sub(s.f(0.0), best)])
+    let id = s.pick(s.value(186, 2, [a, b]), s.offset(state, 4), state)
+    s.min_group(s.pick(tied, id, s.u(64)))
+}
+
+// Trace eight nibbles per iteration. The low four bits of the current
+// state are the emitted symbol, the top two carry into the predecessor.
+priv fn seal_trace(mut s: Spirv, history: u32, start: u32, wrap: bool) -> u32 {
+    let cursor = s.local(3, start)
+    let output = s.local(3, s.u(0))
+    let lp = s.begin_loop(s.u(0), s.u(if wrap { 8 } else { 16 }))
+    let state = s.getu(cursor)
+    let packed = s.u(0)
+    for i in 0..2 {
+        let step = s.minus(s.u(31-i), s.times(lp.index, s.u(2)))
+        let word = s.getu(shared_word(mut s, s.index(step, 32, history)))
+        for j in 0..4 {
+            if !wrap { packed = s.index(s.rem(state, s.u(16)), 1u64 << (4*(i*4+j)), packed) }
+            let source = s.index(s.quot(state, s.u(8)), 4, s.rem(state, s.u(4)))
+            let decisions = s.value(345, 3, [SCOPE_SUBGROUP, word, source])
+            let side = s.value(199, 3, [state, s.u(4)])
+            let p = s.value(203, 3, [decisions, s.offset(side, 8*j), s.u(4)])
+            state = s.index(p, 4, s.quot(state, s.u(16)))
+        }
+    }
+    if !wrap { s.put(output, s.pick(s.eq(lp.index, s.lane), packed, s.getu(output))) }
+    s.put(cursor, state)
+    s.end_loop(lp, 1)
+    if wrap { s.getu(cursor) } else { s.getu(output) }
+}
+
+priv fn seal_encode_shader(layout: SealLayout, f: FullSpec, paged: bool) -> Vec<u32> {
+    let s = storage_shader(ShaderOptions { shuffle: true, paged, warps: 2, shared_words: 2048 })
+    let warp = s.value(61, 3, [42])
+    let work = seal_work(mut s, layout, f, 2, warp)
+    let base = work.record.offset
+    let row = s.rem(work.token, s.u(SEAL_BLOCK))
+    let mean = seal_mean_read(mut s, work.record, base)
+    let v = seal_dense_read(mut s, work.dense)
+    let sum = s.f(0.0)
+    for j in 0..4 { v[j] = s.sub(v[j], mean[j]); sum = s.add(sum, v[j]) }
+    let avg = s.mul(s.sum(sum), s.f(1.0/128.0))
+    let variance = s.f(0.0)
+    for j in 0..4 {
+        let diff = s.sub(v[j], avg)
+        variance = s.add(variance, s.mul(diff, diff))
+    }
+    let sd = s.maxf(s.math(31, s.mul(s.sum(variance), s.f(1.0/128.0))), s.f(1.0e-12))
+    let scale = s.mul(sd, s.f(0.5))
+    let inv = s.divide(s.f(2.0), sd)
+    for j in 0..4 { v[j] = s.mul(v[j], inv) }
+
+    // Both row scales have one writer. Reuse the start of the history
+    // buffer for this exchange before beginning the Viterbi sweeps.
+    let leader = s.leader()
+    s.put(shared_word(mut s, warp), s.value(124, 3, [scale]))
+    s.join(leader)
+    sync_group(mut s)
+    let first = s.when(s.eq(s.plus(s.lane, warp), s.u(0)))
+    let other = s.value(124, 4, [s.getu(shared_word(mut s, s.u(1)))])
+    let at = s.plus(s.offset(base, SEAL_SCALES), s.quot(row, s.u(2)))
+    cache_write(mut s, work.record, at, pack_bf16(mut s, scale, other))
+    s.join(first)
+    sync_group(mut s)
+
+    let table = s.offset(seal_state(mut s), layout.table)
+    let book: Vec<u32> = []
+    for side in 0..2 {
+        for p in 0..16 { book.push(s.read(STATE, s.offset(table, side*4+p*64))) }
+    }
+    let history = s.index(warp, 1024, s.lane)
+    let best = seal_search(mut s, v, book, history, 0)
+    let cut = seal_trace(mut s, history, best, true)
+    sync_group(mut s)
+    let _ = seal_search(mut s, v, book, history, cut)
+    let code = seal_trace(mut s, history, cut, false)
+    let save = s.when(s.lt(s.lane, s.u(16)))
+    cache_write(mut s, work.record, s.index(row, 16, s.plus(base, s.lane)), s.value(124, 4, [code]))
+    s.join(save)
+    s.join(work.active)
+    finish_shader(mut s)
+}

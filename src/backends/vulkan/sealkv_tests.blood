@@ -1,0 +1,250 @@
+namespace bloody_tokens
+
+test "SealKV layout matches K4V4 and covers speculative stage boundaries" {
+    let f = FullSpec { heads: 16, kv_heads: 4, dim: 256, rotary: 64, theta: 1.0e7, gated: true }
+    assert SEAL_RECORD == 282
+    assert seal_words(f, 16)*4 == 16*8*141
+    assert sealed_rows(0) == 0 && sealed_rows(384) == 0
+    assert sealed_rows(385) == 32 && sealed_rows(416) == 32
+    assert sealed_rows(417) == 64
+    assert page_count(sealed_rows(4480)) == 1 && page_count(sealed_rows(4481)) == 2
+    let l = seal_layout(2560, f, 262144, 4)
+    assert l.packed == l.dense+4*l.dense_stride
+    assert l.dense_stride == (128+1296+288)*1024
+    assert l.packed_stride == seal_words(f, 262144-384)
+    let small = seal_layout(2560, f, 32, 1)
+    assert small.dense_stride == 32*1024 && small.packed_stride == 0
+    for n in 384..8193 {
+        let first = SEAL_PREFIX+sealed_rows(n)
+        assert first%32 == 0 && n-first <= SEAL_TAIL && n-first >= 225
+        assert n+4-first <= SEAL_REPLY_RING
+        let prefix = gpu_prefix_plan(n).end
+        let start = prefix/GPU_BATCH*GPU_BATCH
+        assert n-(SEAL_PREFIX+sealed_rows(start)) <= SEAL_PROMPT_RING
+    }
+}
+
+test "SealKV only accepts supported dense attention layouts" {
+    let c = decoder_config(TEST_CONFIG, "probe")?
+    for dim in [128u64, 256, 64, 192] {
+        c.full.dim = dim
+        assert seal_supported(c) == (dim == 128 || dim == 256)
+    }
+    c.full.dim = 256
+    c.full.index.budget = 1024
+    assert !seal_supported(c)
+    c.full.index.budget = 0
+    c.experts.count = 8
+    assert !seal_supported(c)
+}
+
+test "SealKV expands the L=10 reconstruction table" {
+    // Position-weighted sum of the BF16 words in codebook_L10_bf16.bin.
+    let sum: u64 = 0
+    for i in 0..1024 { sum += (i+1)*(seal_code(i).to_bits() >> 16).to_u64() }
+    assert sum == 16926197960
+}
+
+// Read the production format, including the last two wrapping windows of
+// every row, without an attention reduction hiding reconstruction errors.
+priv fn seal_probe_shader(layout: SealLayout, f: FullSpec) -> Vec<u32> {
+    let s = storage_shader(ShaderOptions { shuffle: true, warps: SEAL_WARPS, shared_words: SEAL_TABLE })
+    let worker = seal_stage(mut s, layout, s.x)
+    let token = s.offset(worker, SEAL_PREFIX)
+    let values = seal_load(mut s, layout, f, s.u(0), s.param(PROMPT_LENGTHS), token, s.y, s.u(160))
+    let at = s.index(worker, 2*full_kv(f), s.index(s.y, 2*f.dim, s.times(s.lane, s.u(4))))
+    for i in 0..values.len() { s.write(OUTPUT, s.offset(at, i/4*128+i%4), values[i]) }
+    finish_shader(mut s)
+}
+
+priv fn check_seal_codec(cfg: Decoder) needs { Vk, VkExtension, std.Unsafe, std.sys.Stdio } fails { ModelError } {
+    let g = Device { sealkv: true }
+    defer close_gpu(g)
+    open_gpu(mut g, cfg, 385, 1)?
+    let f = cfg.full
+    let l = g.seal
+    let data = std.bytes.Bytes.new()
+    for _ in 0..l.table { data.push_u32_le(0) }
+    for i in 0..1024 { data.push_u32_le(seal_code(i).to_bits()) }
+    let expected = zeros(32*2*full_kv(f))
+    // The second block straddles the two rings. Include shared offsets,
+    // nearly Gaussian noise, and a wholly zero K or V strip.
+    for row in 0..32 {
+        let dense = if row < 17 { SEAL_PREFIX+row } else { l.reply+row }
+        while data.len() < (l.dense+dense*full_kv(f))*4 { data.push_u32_le(0) }
+        for j in 0..2*full_kv(f) {
+            let i = row*2*full_kv(f)+j
+            let x: f32 = (uniform(42, j.to_u32())-0.5)*6.0-6.0
+            for k in 0..12 { x += uniform(77, (i*12+k).to_u32()) }
+            if j < 128 && row >= 16 { x = 0.0 }
+            let word = x.to_bits() >> 16
+            data.push_u16_le(word.to_u16())
+            expected[i] = std.f32.from_bits(word << 16)
+        }
+    }
+    let set = bind_storage(mut g, (l.packed+l.packed_stride)*4, data.view_of())?
+    let params = std.ffi.MutPtr.from_raw<u32>(g.params.ptr)
+    params.write_at(0, 385)
+    params.write_at(PROMPT_LENGTHS, 145)
+    params.write_at(SEQUENCES, 384)
+    params.write_at(SEQUENCES+2, 0)
+    params.write_at(SEQUENCES+3, 1)
+    install(mut g, "seal_probe", seal_probe_shader(l, f))?
+    let cmd = begin_commands(g)?
+    record_seal(g, cmd, f, set, 1, 1)?
+    dispatch(g, cmd, "seal_probe", set, 32/SEAL_WARPS, f.kv_heads)?
+    assert submit(g, end_commands(cmd)?)
+    let out = std.ffi.MutPtr.from_raw<f32>(g.output.ptr)
+    let error: f32 = 0.0
+    for i in 0..expected.len() {
+        let diff = out.read_at(i)-expected[i]
+        if i%(2*full_kv(f)) < 128 && i >= 16*2*full_kv(f) { assert diff.abs() < 1.0e-9 }
+        error += diff*diff
+    }
+    let mse = error/(expected.len()-16*128).to_f32()
+    std.sys.Stdio.eprintln("SealKV K4V4 mean squared error $mse on unit-variance noise with channel offsets")
+    assert mse > 0.003 && mse < 0.007
+}
+
+test "Vulkan SealKV reconstruction on a block crossing the prompt boundary" {
+    let config = decoder_config(TEST_CONFIG, "probe")?
+    assert seal_supported(config)
+    let layout = seal_layout(config.hidden, config.full, 385, 1)
+    assert layout.reply == 385 && layout.packed_stride == seal_words(config.full, 32)
+    provide { std.sys.Host } {
+        if std.sys.Env.var("QWEN_TEST_DEVICE") == .Some("gpu") {
+            provide { std.Unsafe } {
+                provide { Vk, VkExtension } {
+                    check_seal_codec(config)?
+                }
+            }
+        }
+    }
+}
+
+priv fn check_seal_model(dir: str, cfg: Decoder) needs { Backend, std.sys.Fs, std.sys.Stdio } fails { ModelError } {
+    let tok = tokenizer(dir, cfg)?
+    let ids = prompt_tokens(tok, cfg.arch, [Turn { role: "user", content: "What is 17+24? Give only the number." }])
+    let net = network(dir, cfg)?
+    defer close_network(move net)
+    check_seal_inference(net, ids)
+}
+
+priv fn check_seal_inference(net: Network, ids: [u64]) needs { Backend, std.sys.Stdio } {
+    check_chunked_prefill(net, ids)
+    std.sys.Stdio.eprintln("Checked grouped SealKV prefill and prefix replay")
+    // The second compressed page starts after the protected prefix and
+    // tail. Decode from it, then replay the final tile from the snapshot.
+    check_page_replay(net, ids, KV_PAGE+GPU_BATCH, 7)
+    std.sys.Stdio.eprintln("Checked second SealKV page")
+    let prompt: Vec<u64> = []
+    for i in 0..GPU_BATCH { prompt.push(ids[i%ids.len()]) }
+    let state = Cursor { prompt_len: GPU_BATCH }
+    let x = forward(net, mut state, 0, prompt, false)
+    if net.predictor is .Some(p) { check_predictor_cache(net, p, x, ids) }
+    // Verify across a frame change, reject three drafts and replace
+    // them. A speculative append must not leak into the sealed region.
+    if net.config.predictor {
+        let trial = Cursor { slot: 1, prompt_len: GPU_BATCH }
+        let _ = forward(net, mut trial, 0, prompt, false)
+        let _ = forward(net, mut trial, GPU_BATCH, ids[0..4], true)
+        for _ in 0..3 { rollback(mut trial) }
+        let _ = forward(net, mut state, GPU_BATCH, [ids[0]], false)
+        let expected = forward(net, mut state, GPU_BATCH+1, [ids[7]], false)
+        let actual = forward(net, mut trial, GPU_BATCH+1, [ids[7]], false)
+        // The four-row and single-row matrix projections round differently.
+        assert dot(actual, expected) > 0.99999 * (dot(actual, actual)*dot(expected, expected)).sqrt()
+        assert choose(net, actual, net.norm, Sampling {})[0] == choose(net, expected, net.norm, Sampling {})[0]
+    }
+    assert !Backend.failed()
+}
+
+test "SealKV checkpoint replay, paged attention and speculative rollback" {
+    // A seven-token final chunk must replay one tile from the last page.
+    let plan = gpu_prefix_plan(KV_PAGE+GPU_BATCH+7)
+    assert plan.end == KV_PAGE+GPU_BATCH-16
+    provide { std.sys.Host } {
+        if std.sys.Env.var("QWEN_TEST_DEVICE") == .Some("gpu") {
+            let name = std.sys.Env.var("QWEN_TEST_MODEL") ?? "Qwen3.5-4B"
+            let dir = "models/$name"
+            let cfg = checkpoint_config(dir)?
+            provide { std.Unsafe } {
+                provide { Vk, VkExtension } {
+                    let gpu = Device { sealkv: true }
+                    open_gpu(mut gpu, cfg, cfg.max_positions, 4)?
+                    provide { Nvidia(move gpu) } {
+                        defer Backend.close()
+                        check_seal_model(dir, cfg)?
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Compare distributions with identical histories. Free-running text can
+// diverge after just one different greedy choice. Project the full target
+// vocabulary for each real decode step and accumulate in double precision.
+priv fn token_nll(logits: [f32], best: u64, target: u64) -> f64 {
+    let peak = logits[best].to_f64()
+    let mass: f64 = 0.0
+    for x in logits { mass += (x.to_f64()-peak).exp() }
+    mass.ln()+peak-logits[target].to_f64()
+}
+
+priv fn seal_scores(dir: str, cfg: Decoder, ids: [u64]) -> (f64, Vec<u64>)
+    needs { Backend, std.sys.Fs } fails { ModelError } {
+    let net = network(dir, cfg)?
+    let prefix = 8*GPU_BATCH
+    let cursor = Cursor { prompt_len: prefix }
+    for i in 0..8 {
+        let pos = i*GPU_BATCH
+        let _ = forward(net, mut cursor, pos, ids[pos..pos+GPU_BATCH], false)
+    }
+    let best: Vec<u64> = []
+    let loss: f64 = 0.0
+    for pos in prefix..prefix+GPU_BATCH {
+        let x = forward(net, mut cursor, pos, [ids[pos]], false)
+        let logits = project(net.embed, norm_batch(x, net.norm, cfg.epsilon))
+        let top = argmax(logits)
+        best.push(top)
+        loss += token_nll(logits, top, ids[pos+1])
+    }
+    close_network(move net)
+    assert !Backend.failed()
+    ((loss/best.len().to_f64()).exp(), move best)
+}
+
+test "SealKV teacher-forced perplexity and greedy agreement" {
+    let loss = token_nll([1024.0, 1024.0], 0, 1)
+    assert (loss.exp()-2.0).abs() < 1.0e-9
+    provide { std.sys.Host } {
+        if std.sys.Env.var("SEALKV_CORPUS") is .Some(path) {
+            let dir = "models/Qwen3.5-4B"
+            let cfg = checkpoint_config(dir)?
+            assert cfg.tied
+            let ids = encode(tokenizer(dir, cfg)?, read_model_file(path)?)
+            assert ids.len() > 9*GPU_BATCH
+            provide { std.Unsafe } {
+                provide { Vk, VkExtension } {
+                    let fp = Device {}
+                    open_gpu(mut fp, cfg, cfg.max_positions, 1)?
+                    let (base, a) = provide { Nvidia(move fp) } {
+                        defer Backend.close()
+                        seal_scores(dir, cfg, ids)?
+                    }
+                    let seal = Device { sealkv: true }
+                    open_gpu(mut seal, cfg, cfg.max_positions, 1)?
+                    let (packed, b) = provide { Nvidia(move seal) } {
+                        defer Backend.close()
+                        seal_scores(dir, cfg, ids)?
+                    }
+                    let same: u64 = 0
+                    for i in 0..a.len() { if a[i] == b[i] { same += 1 } }
+                    std.sys.Stdio.eprintln("Perplexity FP32 $base, SealKV $packed. Greedy agreement $same/${a.len()}.")
+                    assert base >= 1.0 && packed >= 1.0
+                }
+            }
+        }
+    }
+}

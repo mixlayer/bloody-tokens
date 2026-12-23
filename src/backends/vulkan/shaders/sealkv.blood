@@ -1,0 +1,179 @@
+namespace bloody_tokens
+
+// Work in the same lane-major order as vectorized GQA. Each lane owns
+// four adjacent coordinates in each 128-channel strip. The sign masks
+// are the balanced seed-zero signs, one bit per lane and coordinate.
+priv const SEAL_SIGNS: [u64; 4] = [0x86bb7f34, 0x36a85553, 0x3ab21093, 0xb3cc837a]
+
+priv fn seal_sign(mut s: Spirv, x: u32, j: u64) -> u32 {
+    let bit = s.rem(s.value(194, 3, [s.u(SEAL_SIGNS[j]), s.lane]), s.u(2))
+    let scale = s.f(1.0/SEAL_WIDTH.to_f32().sqrt())
+    s.mul(x, s.pickf(s.eq(bit, s.u(0)), scale, s.sub(s.f(0.0), scale)))
+}
+
+// Apply the normalized Hadamard transform then the sign mask to Q,
+// post-RoPE K and V. Invert it before the original per-channel gate.
+priv fn seal_rotate(mut s: Spirv, mut v: Vec<u32>, inverse: bool) {
+    for strip in 0..v.len()/4 {
+        let base = strip*4
+        if inverse { for j in 0..4 { v[base+j] = seal_sign(mut s, v[base+j], j) } }
+        for stride in [1u64, 2] {
+            for j in 0..4 {
+                if (j & stride) != 0 { continue }
+                let a = v[base+j]
+                let b = v[base+j+stride]
+                v[base+j] = s.add(a, b)
+                v[base+j+stride] = s.sub(a, b)
+            }
+        }
+        for mask in [1u64, 2, 4, 8, 16] {
+            let low = s.eq(s.value(199, 3, [s.lane, s.u(mask)]), s.u(0))
+            for j in 0..4 {
+                let x = v[base+j]
+                let y = s.value(346, 4, [SCOPE_SUBGROUP, x, s.u(mask)])
+                v[base+j] = s.pickf(low, s.add(y, x), s.sub(y, x))
+            }
+        }
+        if !inverse { for j in 0..4 { v[base+j] = seal_sign(mut s, v[base+j], j) } }
+    }
+}
+
+// The first compressed position is 128. The end moves in 32-row stages,
+// leaving 225..256 recent tokens dense. It depends only on the current
+// length, including when a speculative pass rewinds or a prefix resumes.
+priv fn seal_end(mut s: Spirv, n: u32) -> u32 {
+    let frame = s.times(s.quot(s.offset(n, SEAL_STAGE-1), s.u(SEAL_STAGE)), s.u(SEAL_STAGE))
+    s.pick(s.lt(frame, s.u(SEAL_PREFIX+SEAL_TAIL)), s.u(SEAL_PREFIX), s.minus(frame, s.u(SEAL_TAIL)))
+}
+
+priv fn seal_dense_at(mut s: Spirv, layout: SealLayout, f: FullSpec, slot: u32, prompt: u32, token: u32, strip: u32) -> u32 {
+    let t = s.minus(token, s.u(SEAL_PREFIX))
+    let saved = s.offset(s.rem(t, s.u(SEAL_PROMPT_RING)), SEAL_PREFIX)
+    let live = s.offset(s.rem(t, s.u(SEAL_REPLY_RING)), layout.reply)
+    let row = s.pick(s.lt(token, s.u(SEAL_PREFIX)), token, s.pick(s.lt(token, prompt), saved, live))
+    let base = s.index(slot, layout.dense_stride, s.u(layout.dense))
+    s.index(row, full_kv(f), s.index(strip, SEAL_WIDTH/2, s.index(s.lane, 2, base)))
+}
+
+priv fn seal_record(mut s: Spirv, layout: SealLayout, f: FullSpec, slot: u32, token: u32, strip: u32) -> CacheRow {
+    let row = s.minus(token, s.u(SEAL_PREFIX))
+    let base = s.u(layout.packed)
+    let page: u32 = 0
+    if s.paged {
+        let pages = s.quot(s.offset(s.param(0), KV_PAGE-1), s.u(KV_PAGE))
+        let id = s.plus(s.times(slot, pages), s.quot(row, s.u(KV_PAGE)))
+        page = page_pointer(mut s, s.index(id, 4, base))
+        base = s.u(0)
+        row = s.rem(row, s.u(KV_PAGE))
+    } else {
+        base = s.index(slot, layout.packed_stride, base)
+    }
+    let record = s.index(s.quot(row, s.u(SEAL_BLOCK)), 2*full_kv(f)/SEAL_WIDTH, strip)
+    CacheRow { page, offset: s.index(record, SEAL_RECORD, base) }
+}
+
+priv fn seal_bf16(mut s: Spirv, bits: u32, high: bool) -> u32 {
+    let word = if high { s.value(199, 3, [bits, s.u(0xffff0000)]) } else { s.value(196, 3, [bits, s.u(16)]) }
+    s.value(124, 4, [word])
+}
+
+priv fn seal_dense_read(mut s: Spirv, at: u32) -> Vec<u32> {
+    let v: Vec<u32> = []
+    for i in 0..2 {
+        let bits = s.value(124, 3, [s.read(STATE, s.offset(at, i))])
+        v.push(seal_bf16(mut s, bits, false))
+        v.push(seal_bf16(mut s, bits, true))
+    }
+    v
+}
+
+priv fn seal_append(mut s: Spirv, layout: SealLayout, f: FullSpec, slot: u32, prompt: u32, pos: u32, at: u32, keys: [u32]) {
+    let values: Vec<u32> = []
+    for i in 0..f.dim/32 { values.push(s.read(OUTPUT, s.offset(at, full_kv(f)+i*32))) }
+    seal_rotate(mut s, mut values, false)
+    let first = s.times(s.x, s.u(2*f.dim/SEAL_WIDTH))
+    let base = seal_dense_at(mut s, layout, f, slot, prompt, pos, first)
+    for i in 0..f.dim/64 {
+        let col = i/2*64+i%2
+        s.write(STATE, s.offset(base, col), pack_bf16(mut s, keys[i*2], keys[i*2+1]))
+        s.write(STATE, s.offset(base, f.dim/2+col), pack_bf16(mut s, values[i*2], values[i*2+1]))
+    }
+}
+
+// Nibbles are offset binary. Always subtract the *stored* mean during
+// encoding so the residual also carries its quantization error.
+priv fn seal_mean_read(mut s: Spirv, record: CacheRow, base: u32) -> Vec<u32> {
+    let word = cache_read(mut s, record, s.plus(s.offset(base, SEAL_CODES), s.quot(s.lane, s.u(2))))
+    let m = cache_read(mut s, record, s.offset(base, SEAL_MEAN_SCALE))
+    let shift = s.times(s.rem(s.lane, s.u(2)), s.u(16))
+    let codes = s.value(194, 3, [s.value(124, 3, [word]), shift])
+    let out: Vec<u32> = []
+    for j in 0..4 {
+        let code = s.value(203, 3, [codes, s.u(4*j), s.u(4)])
+        out.push(s.mul(m, s.sub(s.value(112, 4, [code]), s.f(8.0))))
+    }
+    out
+}
+
+// Stage the table once per workgroup. Its random accesses in the token
+// loop otherwise dominate the cost of reading packed K and V.
+priv fn seal_stage(mut s: Spirv, layout: SealLayout, job: u32) -> u32 {
+    let warp = s.value(61, 3, [42])
+    let lane = s.index(warp, 32, s.lane)
+    for t in 0..SEAL_TABLE/(SEAL_WARPS*32) {
+        let idx = s.offset(lane, t*SEAL_WARPS*32)
+        let value = s.read(STATE, s.offset(idx, layout.table))
+        s.put(shared_word(mut s, idx), s.value(124, 3, [value]))
+    }
+    sync_group(mut s)
+    s.index(job, SEAL_WARPS, warp)
+}
+
+// Reconstruct four values straight into registers. Two adjacent lanes
+// share a word. The final six bits come from the next word, wrapping
+// within this token's 512-bit circular code.
+priv fn seal_decode(mut s: Spirv, record: CacheRow, base: u32, row: u32) -> Vec<u32> {
+    let at = s.index(row, 16, s.plus(base, s.quot(s.lane, s.u(2))))
+    let bits = s.value(124, 3, [cache_read(mut s, record, at)])
+    let neighbor = s.rem(s.offset(s.lane, 2), s.u(32))
+    let next = s.value(345, 3, [SCOPE_SUBGROUP, bits, neighbor])
+    let joined = s.value(197, 3, [s.value(194, 3, [bits, s.u(16)]), s.value(196, 3, [next, s.u(16)])])
+    let stream = s.pick(s.eq(s.rem(s.lane, s.u(2)), s.u(0)), bits, joined)
+    let scale_at = s.plus(s.offset(base, SEAL_SCALES), s.quot(row, s.u(2)))
+    let scales = s.value(124, 3, [cache_read(mut s, record, scale_at)])
+    let scale = s.pickf(s.eq(s.rem(row, s.u(2)), s.u(0)), seal_bf16(mut s, scales, false), seal_bf16(mut s, scales, true))
+    let values = seal_mean_read(mut s, record, base)
+    for j in 0..4 {
+        let w = s.value(203, 3, [stream, s.u(4*j), s.u(10)])
+        let x = s.value(124, 4, [s.getu(shared_word(mut s, w))])
+        values[j] = s.add(values[j], s.mul(scale, x))
+    }
+    values
+}
+
+// One subgroup reads one token and KV head. Do not form a device
+// pointer for a protected or unsealed token, even for masked tile rows.
+priv fn seal_load(mut s: Spirv, layout: SealLayout, f: FullSpec, slot: u32, prompt: u32, token: u32, group: u32, end: u32) -> Vec<u32> {
+    let strips = 2*f.dim/SEAL_WIDTH
+    let first = s.times(group, s.u(strips))
+    let packed = s.value(167, 2, [s.lt(s.u(SEAL_PREFIX-1), token), s.lt(token, end)])
+    let values: Vec<u32> = []
+    for _ in 0..strips*4 { values.push(s.local(4, s.f(0.0))) }
+    let coded = s.when(packed)
+    let record = seal_record(mut s, layout, f, slot, token, first)
+    let row = s.rem(token, s.u(SEAL_BLOCK))
+    for i in 0..strips {
+        let v = seal_decode(mut s, record, s.offset(record.offset, i*SEAL_RECORD), row)
+        for j in 0..4 { s.put(values[i*4+j], v[j]) }
+    }
+    s.join(coded)
+    let raw = s.when(s.value(168, 2, [packed]))
+    let at = seal_dense_at(mut s, layout, f, slot, prompt, token, first)
+    for i in 0..strips {
+        let v = seal_dense_read(mut s, s.offset(at, i*64))
+        for j in 0..4 { s.put(values[i*4+j], v[j]) }
+    }
+    s.join(raw)
+    for v in mut values { v = s.getf(v) }
+    values
+}

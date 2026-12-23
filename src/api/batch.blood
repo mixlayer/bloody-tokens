@@ -90,7 +90,8 @@ priv fn advance_group(net: Network, tok: Tokenizer, mut jobs: [Job], prefill: bo
         let pos = jobs[i].pos
         options[i] = options_for(jobs[i])
         let count = if prefill { jobs[i].prompt.len()-pos } else { width }
-        cursor.group[i] = Sequence { pos, count, previous: jobs[i].cache.previous, slot: jobs[i].cache.slot, bank: jobs[i].cache.bank }
+        cursor.group[i] = Sequence { pos, count, prompt_len: jobs[i].prompt.len(),
+            previous: jobs[i].cache.previous, slot: jobs[i].cache.slot, bank: jobs[i].cache.bank }
         if prefill {
             // Other requests can change the reduction order for a short prompt.
             if jobs[i].prefix.narrow { jobs[i].prefix.end = 0 }

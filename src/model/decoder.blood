@@ -55,12 +55,15 @@ priv struct Cache {
 
 @derive(Copy)
 priv struct Sequence {
+    prompt_len: u64 = 0,
     previous: TokenContext = TokenContext {},
     slot: u64 = 0, bank: u64 = 0, pos: u64 = 0, count: u64 = 0,
     capture: u64 = 0,
 }
 
 priv struct Cursor {
+    // Keep a reusable prompt's recent KV rows separate from generated rows.
+    prompt_len: u64 = 0,
     previous: TokenContext = TokenContext {},
     lexical: Vec<f32> = [],
     group: Vec<Sequence> = [],

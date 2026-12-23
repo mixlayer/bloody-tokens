@@ -256,11 +256,14 @@ priv fn check_chunked_prefill(net: Network, prompt: [u64]) needs { Backend } {
 
 // Allocate a second page, restore a checkpoint inside the first and
 // replay across the boundary. Growing the cache must preserve every row.
-priv fn check_page_replay(net: Network, prompt: [u64]) needs { Backend } {
+priv fn check_page_replay(net: Network, prompt: [u64], boundary: u64 = KV_PAGE, extra: u64 = 1) needs { Backend } {
     let tokens: Vec<u64> = []
     for i in 0..GPU_BATCH { tokens.push(prompt[i%prompt.len()]) }
-    let cursor = Cursor { slot: 3 }
-    let start = KV_PAGE-GPU_BATCH
+    // A short final chunk puts the reusable prefix in the preceding
+    // chunk. Its incoming attention tail must survive these extra rows.
+    let lookahead = prompt[0..extra]
+    let cursor = Cursor { slot: 3, prompt_len: boundary+lookahead.len() }
+    let start = boundary-GPU_BATCH
     let pos: u64 = 0
     while pos < start {
         let _ = forward(net, mut cursor, pos, tokens, false)
@@ -270,12 +273,12 @@ priv fn check_page_replay(net: Network, prompt: [u64]) needs { Backend } {
     cursor.capture = cut
     let expected = forward(net, mut cursor, start, tokens, false)
     cursor.capture = 0
-    let next = forward(net, mut cursor, KV_PAGE, [prompt[0]], false)
+    let next = forward(net, mut cursor, boundary, lookahead, false)
     cursor.resume = true
     let tail = forward(net, mut cursor, start+cut, tokens.view_of()[cut..GPU_BATCH], false)
     assert_identical(tail, expected.view_of()[cut*net.config.hidden..expected.len()])
     cursor.resume = false
-    assert_identical(forward(net, mut cursor, KV_PAGE, [prompt[0]], false), next)
+    assert_identical(forward(net, mut cursor, boundary, lookahead, false), next)
     assert !Backend.failed()
 }
 

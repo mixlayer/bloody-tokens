@@ -53,6 +53,7 @@ priv fn group_shader(tiles: bool, warps: u64) -> Spirv {
 priv struct ShaderOptions {
     tiles: bool = false, warps: u64 = 1, vector_buffer: u32 = 0, shuffle: bool = false,
     panel_vectors: u64 = 0,
+    shared_words: u64 = 0,
     pack_pairs: bool = false,
     paged: bool = false,
 }
@@ -145,6 +146,12 @@ priv fn storage_shader(options: ShaderOptions) -> Spirv {
         s.emit(32, [55, 4, 54])
         s.emit(32, [PANEL_PTR, 4, 48])
         s.emit(59, [55, PANEL, 4]) // Workgroup
+    } else if options.shared_words > 0 {
+        s.emit(43, [3, 43, options.shared_words.to_u32()])
+        s.emit(28, [44, 3, 43])
+        s.emit(32, [45, 4, 44])
+        s.emit(32, [46, 4, 3])
+        s.emit(59, [45, 47, 4])
     } else if warps > 1 {
         s.emit(43, [3, 43, warps.to_u32()])
         s.emit(28, [44, 4, 43])
@@ -160,6 +167,12 @@ priv fn storage_shader(options: ShaderOptions) -> Spirv {
     s.y = s.value(81, 3, [group, 1])
     s.lane = s.value(61, 3, [19])
     s
+}
+
+priv fn shared_word(mut s: Spirv, at: u32) -> u32 { s.value(65, 46, [47, at]) }
+
+priv fn sync_group(mut s: Spirv) {
+    s.emit(224, [s.u(2), s.u(2), s.u(0x108)])
 }
 
 priv fn finish_shader(mut s: Spirv) -> Vec<u32> {

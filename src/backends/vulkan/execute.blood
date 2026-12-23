@@ -67,7 +67,7 @@ priv layer Nvidia(move gpu: Device): Backend needs { Vk, VkExtension, std.Unsafe
         let n = x.len()/cfg.hidden
         let group = state.group.clone()
         if group.is_empty() {
-            group.push(Sequence { slot: state.slot, bank: state.bank, pos, count: n, capture: state.capture })
+            group.push(Sequence { slot: state.slot, bank: state.bank, pos, count: n, capture: state.capture, prompt_len: state.prompt_len })
         }
         let size = group.len()
         let width = n/size
@@ -110,6 +110,10 @@ priv layer Nvidia(move gpu: Device): Backend needs { Vk, VkExtension, std.Unsafe
                 }
                 let base = SEQUENCES+i*4
                 params.write_at(CAPTURES+i, seq.capture.to_u32())
+                if g.sealkv {
+                    let prompt = if seq.prompt_len == 0 { seq.pos+seq.count } else { seq.prompt_len }
+                    params.write_at(PROMPT_LENGTHS+i, prompt.to_u32())
+                }
                 params.write_at(base, seq.pos.to_u32())
                 params.write_at(base+1, seq.bank.to_u32())
                 params.write_at(base+2, if g.grouped { seq.slot.to_u32() } else { 0 })

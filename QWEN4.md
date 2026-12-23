@@ -9,7 +9,7 @@ make build
 ./bloody-tokens --model models/Qwen4-35B-A3B
 ```
 
-For CPU inference, add `--device cpu --threads 20`. For NVIDIA Vulkan, the default is `--device gpu`. On the GB10 with four 8,192-token slots the Vulkan process used about 67 GiB of device memory. Allow additional system memory for embeddings, file cache and loading. The CPU maps expert weights on demand, so the first request can be slower while pages are read from storage. Longer contexts and more simultaneous requests require additional cache space. The application limits context to 262,144 tokens including the reply. The measurements below used 8,192.
+For CPU inference, add `--device cpu --threads 20`. For NVIDIA Vulkan, the default is `--device gpu`. On the GB10 with four 8,192-token slots the Vulkan process used about 67 GiB of device memory. Allow additional system memory for embeddings, file cache and loading. The CPU maps expert weights on demand, so the first request can be slower while pages are read from storage. Longer contexts and more simultaneous requests require additional cache space. The checkpoint specifies a shared window of 1,048,576 tokens including the reply. Use `--context 8192` to reproduce the window used below. The full window on Vulkan requires buffer device addresses, and filling it requires enough memory for all the KV pages.
 
 ## Responses API
 

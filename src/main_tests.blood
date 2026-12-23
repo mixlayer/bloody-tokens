@@ -11,6 +11,17 @@ test "CLI defaults to chat and HTTP requires a port" {
     assert (try cli.parse<Cli>(["--serve", "1", "--port", "2"])).is_err()
 }
 
+test "context defaults to the checkpoint and overrides cannot extend it" {
+    let defaults = cli.parse<Cli>([])?
+    assert context_limit(defaults.context, 262144)? == 262144
+    assert context_limit(defaults.context, 40960)? == 40960
+    assert context_limit(defaults.context, 1048576)? == 1048576
+    let smaller = cli.parse<Cli>(["--context", "8192"])?
+    assert context_limit(smaller.context, 262144)? == 8192
+    assert (try context_limit(smaller.context, 4096)).is_err()
+    assert (try context_limit(.Some(0), 262144)).is_err()
+}
+
 test "CLI rejects an invalid device before accessing the model" {
     provide { std.sys.Host } {
         provide { std.sys.Env.Test } {

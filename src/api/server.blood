@@ -50,7 +50,7 @@ priv layer Api(handle: http.ServerHandle, args: Cli, cfg: Decoder, network: std.
         let busy = std.sync.Mutex.with<Requests, bool>(active) { mut pool => pool.jobs.len() >= args.parallel.to_u64() }
         if busy { return problem(503, "All inference slots are busy.", "", "server_overloaded") }
         let ids = prompt_tokens(tok, cfg.arch, turns)
-        if !fit_context(mut opts, ids.len(), args.context.to_u64()) {
+        if !fit_context(mut opts, ids.len(), cfg.max_positions) {
             return problem(400, "Input and requested output exceed the context window.", "input", "context_length_exceeded")
         }
         let arrival = std.sys.Clock.now()
@@ -90,7 +90,8 @@ priv layer Api(handle: http.ServerHandle, args: Cli, cfg: Decoder, network: std.
 priv fn serve(args: Cli, port: u16, cfg: Decoder, network: std.sync.Mutex<Network>, tok: Tokenizer) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Signals, Backend } fails { std.sys.IoError, http.RouteConflict } {
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer { signals.close() ?? () }
-    let (server, handle) = http.BoundServer.bind(http.ServerConfig { port, max_conns: 128 })?
+    let config = http.Config { max_body: prompt_bytes(cfg.max_positions) }
+    let (server, handle) = http.BoundServer.bind(http.ServerConfig { port, max_conns: 128, config })?
     defer handle.release()
     std.sys.Stdio.eprintln("Listening on http://127.0.0.1:${handle.port()}/v1")
     provide { Api(handle, args, cfg, network, tok), http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {

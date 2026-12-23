@@ -31,7 +31,7 @@ Run `./bloody-tokens` to chat on the GPU. It loads the model locally and opens n
 | `/help` | Show the chat commands |
 | `/quit`, `/exit` or Ctrl+D | Quit |
 
-Each turn includes the conversation history in the prompt. Chat automatically [reuses matching prompt tokens](#prompt-reuse) across turns. `/clear` and `/reset` discard both the history and its checkpoint. A reply can use the rest of the configured context window. If a message leaves no room for a reply, chat keeps the previous history and asks you to shorten it or clear the conversation.
+Each turn includes the conversation history in the prompt. Chat automatically [reuses matching prompt tokens](#prompt-reuse) across turns. `/clear` and `/reset` discard both the history and its checkpoint. A reply can use the rest of the checkpoint’s context window. The official Qwen3.5-4B checkpoint allows 262,144 tokens in total, including the chat template, history and reply. Use `./bloody-tokens --context 8192` for a smaller window. If a message leaves no room for a reply, chat keeps the previous history and asks you to shorten it or clear the conversation.
 
 After each reply, the dim footer shows output count, decode speed and how many input tokens came from the prefix cache. For example, `└ 128 tok / 59.5 tok/s · 512/548 input tokens cached` means Blood processed 36 new prompt tokens. The rate excludes the first token and prompt processing. For a one-token reply it uses the full turn time. Set `NO_COLOR=1` to disable dimming. Redirected standard error gets the same stats in plain text.
 
@@ -113,7 +113,7 @@ The [prefix matcher](src/api/prefix.blood) checks the predictor's extra input to
 
 - `--device gpu` selects an NVIDIA Vulkan 1.1 device with 32-lane arithmetic subgroups and sufficient storage buffer range for each matrix and cache. The 4B vocabulary head needs 1,271,398,400 bytes. The tiled kernels require matrix input widths divisible by 256, head dimensions divisible by 32 and rotary widths divisible by 64. Unsupported shapes fail at startup.
 - `--device cpu --threads 20` uses SIMD and the Blood worker pool. The thread count is a maximum. The runtime pool can also be limited with `BLOOD_THREADS`.
-- `--context 8192` sets the combined input and output budget, including chat history. Valid values range from 512 to the smaller of 262144 and the checkpoint’s position limit.
+- `--context TOKENS` overrides the combined input and output budget for chat and the server. The default and maximum come from `max_position_embeddings` in the checkpoint’s text configuration. Choose a positive value that leaves room for the formatted prompt and a reply. For example, `./bloody-tokens --serve 8080 --context 32768` limits each request to 32,768 tokens.
 - `--parallel 1` reserves one request slot by default. Choose up to 32. Use `--parallel 4` to batch four concurrent GPU requests. Requests beyond the configured limit receive HTTP 503. Disconnecting releases the slot.
 - `--mtp-steps 3` allows up to three draft tokens for a single greedy GPU request when the checkpoint includes a predictor. The main decoder verifies each proposed prefix in one pass. Use `--mtp-steps 1` for one draft. Concurrent batches and CPU requests use at most one. Positive temperature disables speculation.
 - `--full-draft-head` uses the original BF16 vocabulary projection for proposals. By default the tiled GPU path also builds a shared INT8 copy of that projection at startup with one scale per 128 weights. It saves bandwidth on draft tokens and takes about 625 MiB for 4B. The main decoder always scores the full vocabulary with the original BF16 weights. `--no-mtp` skips both the predictor and the extra copy.
@@ -190,6 +190,8 @@ The repeated-word prompt described below was followed by “Continue the story w
 
 For a storage comparison, the first 1,024 tokens of a documentation prompt occupied 72 MiB of FP32 keys and values across the eight attention layers and the predictor. Lossless Zstandard level 1 produced 67.0 MiB. Separating the exponent bytes first produced 60.8 MiB. These were offline round-trip tests. Reusing the live buffers costs no additional KV storage or decompression. [SealKV](https://arxiv.org/abs/2612.02036) uses low-bit quantization and measures model quality, so it cannot guarantee bit-exact recovery.
 
+A separate full-window check used the official 4B model, a single GPU slot and the repeated-word prompt below. With 262,140 input tokens and no explicit output cap, the server generated four tokens and reached exactly 262,144 total. Repeating the request reused 262,128 input tokens and produced the same reply. These two requests took 131.4 s and 0.77 s end to end. This was a single check of the context boundary.
+
 ### Time to first text
 
 These earlier measurements use the official Qwen3.5-4B BF16 checkpoint, an 8,192-token context and a single streaming client over loopback. Blood ran with `--serve 0 --device gpu --context 8192 --parallel 4 --mtp-steps 3`. Each entry is the median of three warm requests, timed from sending the request to receiving the first nonempty text delta. Each request asked for eight greedy tokens with thinking disabled and no cross-request prefix reuse. Use `--no-prefix-cache` to repeat this comparison.
@@ -233,7 +235,7 @@ Blood reached first text sooner through 1,024 tokens. The two engines were withi
 <details>
 <summary>Earlier decode, batching and GEMM measurements</summary>
 
-Both engines loaded the same official Qwen3.5-4B BF16 checkpoint with an 8,192-token context, four request slots and greedy decoding. The comparison uses a warm Blood release build with `--serve 0 --device gpu --parallel 4` and earlier SGLang 1.0.1+g9aa213f253d3 measurements on the same machine. Both allow three draft steps on a single request. Blood uses one step for batched requests. The first column of results is from an earlier Blood release that used one step throughout.
+Both engines loaded the same official Qwen3.5-4B BF16 checkpoint with an 8,192-token context, four request slots and greedy decoding. The comparison uses a warm Blood release build with `--serve 0 --device gpu --context 8192 --parallel 4` and earlier SGLang 1.0.1+g9aa213f253d3 measurements on the same machine. Both allow three draft steps on a single request. Blood uses one step for batched requests. The first column of results is from an earlier Blood release that used one step throughout.
 
 | Workload | Earlier Blood, one draft | Blood | SGLang |
 | --- | ---: | ---: | ---: |

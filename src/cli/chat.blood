@@ -82,16 +82,17 @@ priv fn chat(args: Cli, net: Network, tok: Tokenizer)
     let dim = footer_terminal && (std.sys.Env.var("NO_COLOR") ?? "").is_empty() &&
         (std.sys.Env.var("TERM") ?? "") != "dumb" && (std.sys.Env.var("CLICOLOR") ?? "") != "0"
     if interactive { std.sys.Stdio.eprintln(CHAT_HELP) }
-    let input = std.io.StdinLineReader.new(std.io.Options {})
+    let context = net.config.max_positions
+    let input = std.io.StdinLineReader.new(std.io.Options.bounded(prompt_bytes(context)))
     let history = Conversation {}
     let out = std.bytes.Bytes.new()
     while read_message(mut input, mut history, interactive)? is .Some(message) {
         history.turns.push(Turn { role: "user", content: move message })
         let ids = prompt_tokens(tok, net.config.arch, history.turns)
         let opts = Options { format: .Text }
-        if !fit_context(mut opts, ids.len(), args.context.to_u64()) {
+        if !fit_context(mut opts, ids.len(), context) {
             history.turns.truncate(history.turns.len()-1)
-            std.sys.Stdio.eprintln("No room for a reply in the ${args.context}-token context. Shorten your message or use /clear.")
+            std.sys.Stdio.eprintln("No room for a reply in the $context-token context. Shorten your message or use /clear.")
             continue
         }
         let job = new_job(args, net.config, opts, move ids, std.sys.Clock.wall().ns)

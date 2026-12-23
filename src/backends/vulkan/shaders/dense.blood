@@ -2,9 +2,9 @@ namespace bloody_tokens
 
 // Binding 0 begins with the branch normalization weights. The rest of the
 // allocation belongs to that block's attention operation and request slot.
-priv fn norm_shader(width: u64, eps: f32, residual: bool) -> Vec<u32> {
+priv fn norm_shader(width: u64, eps: f32, residual: bool, packed: bool) -> Vec<u32> {
     let warps: u64 = 8
-    let s = group_shader(false, warps)
+    let s = storage_shader(ShaderOptions { warps, pack_pairs: packed })
     let warp = s.value(61, 3, [42])
     let channel = s.index(warp, 32, s.lane)
     let base = s.index(s.x, width, channel)
@@ -21,8 +21,10 @@ priv fn norm_shader(width: u64, eps: f32, residual: bool) -> Vec<u32> {
     let scale = batch_rms(mut s, sum, warp, warps, width, eps)
     for j in 0..width/(warps*32) {
         let w = s.read(STATE, s.offset(channel, j*warps*32))
-        s.write(INPUT, s.offset(base, j*warps*32), s.mul(s.mul(values[j], scale), w))
+        values[j] = s.mul(s.mul(values[j], scale), w)
+        if !packed { s.write(INPUT, s.offset(base, j*warps*32), values[j]) }
     }
+    if packed { store_packed(mut s, width, s.x, channel, 0, values, warps*32) }
     finish_shader(mut s)
 }
 

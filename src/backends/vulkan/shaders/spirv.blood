@@ -51,6 +51,7 @@ priv fn group_shader(tiles: bool, warps: u64) -> Spirv {
 priv struct ShaderOptions {
     tiles: bool = false, warps: u64 = 1, vector_buffer: u32 = 0, shuffle: bool = false,
     panel_vectors: u64 = 0,
+    pack_pairs: bool = false,
 }
 
 priv fn storage_shader(options: ShaderOptions) -> Spirv {
@@ -62,7 +63,7 @@ priv fn storage_shader(options: ShaderOptions) -> Spirv {
     s.emit(17, [1])
     s.emit(17, [61])
     s.emit(17, [63])
-    if s.shuffle { s.emit(17, [65]) } // GroupNonUniformShuffle
+    if s.shuffle || options.pack_pairs { s.emit(17, [65]) } // GroupNonUniformShuffle
     if tiles {
         s.emit(17, [5345]) // VulkanMemoryModel
         s.emit(17, [6022]) // CooperativeMatrixKHR

@@ -57,9 +57,14 @@ priv fn configure_kernels(mut g: Device, c: Decoder) needs { Vk, std.Unsafe } fa
         install(mut g, "fold", fold_shader())?
         install(mut g, "reorder", tile_weights_shader())?
     }
+    if g.tiles && g.shuffle && c.experts.count == 0 {
+        install(mut g, "pre_pack", norm_shader(h, c.epsilon, true, true))?
+        install(mut g, "input_pack", norm_shader(h, c.epsilon, false, true))?
+        if c.layers.contains(.Delta) { install(mut g, "gate_pack", delta_gate_shader(h, c.delta, c.epsilon, true))? }
+    }
     if c.experts.count != 0 { install_sparse(mut g, c)? }
-    install(mut g, "input", norm_shader(h, c.epsilon, false))?
-    install(mut g, "pre", norm_shader(h, c.epsilon, true))?
+    install(mut g, "input", norm_shader(h, c.epsilon, false, false))?
+    install(mut g, "pre", norm_shader(h, c.epsilon, true, false))?
     install(mut g, "swiglu", swiglu_shader(c.intermediate))?
     install(mut g, "residual", residual_shader())?
     if c.layers.contains(.Full) || c.predictor {
@@ -98,7 +103,7 @@ priv fn configure_kernels(mut g: Device, c: Decoder) needs { Vk, std.Unsafe } fa
             install(mut g, "inverse", delta_inverse_shader(c.delta))?
             install(mut g, "block", delta_block_shader(h, c.delta))?
         }
-        install(mut g, "gate", delta_gate_shader(h, c.delta, c.epsilon))?
+        install(mut g, "gate", delta_gate_shader(h, c.delta, c.epsilon, false))?
     }
 }
 
@@ -310,11 +315,12 @@ priv fn bind_gpu_block(mut g: Device, c: Decoder, mut b: Block) needs { Vk, std.
 // payloads for a stack are embeddings, the cursor and final hidden states.
 priv fn record_stack(g: Device, c: Decoder, stack: Stack, slot: u64, width: u64, sequences: u64, verify: bool, wide: bool) -> u64 needs { Vk } fails { ModelError } {
     let cmd = begin_commands(g)?
-    let pre = "input"
+    let n = sequences*width
+    let packed = g.tiles && g.shuffle && c.experts.count == 0 && n >= 128
+    let pre = if packed { "input_pack" } else { "input" }
     // Steps 1, 2 and 4 save every speculative prefix. Longer prompts
     // use a loop bounded by each sequence’s actual length.
     let step = if width > 2 && !verify { 8 } else { width }
-    let n = sequences*width
     let mode = "embed_streams"
     for i in 0..stack.blocks.len() {
         let b = stack.blocks.view_of()[i]
@@ -335,16 +341,17 @@ priv fn record_stack(g: Device, c: Decoder, stack: Stack, slot: u64, width: u64,
             }
         } else {
             dispatch(g, cmd, pre, b.sets[slot], n, 1)?
-            pre = "pre"
+            pre = if packed { "pre_pack" } else { "pre" }
         }
         let set = b.sets[slot]
         if g.fused_swiglu && n >= 256 && b.op is .SwiGLU {
-            dispatch(g, cmd, "pack", b.proj.set, c.hidden/PACK_COLS, n)?
+            if !packed { dispatch(g, cmd, "pack", b.proj.set, c.hidden/PACK_COLS, n)? }
             dispatch(g, cmd, "fused_swiglu", b.proj.set, n/64, c.intermediate/64)?
             record_packed_gemm(g, cmd, b.out, n)?
             continue
         }
-        record_matrix(g, cmd, b.proj, n)?
+        if packed { record_packed_gemm(g, cmd, b.proj, n)? }
+        else { record_matrix(g, cmd, b.proj, n)? }
         match b.op {
             .SwiGLU => {
                 if g.tiles && n >= 16 {
@@ -390,6 +397,11 @@ priv fn record_stack(g: Device, c: Decoder, stack: Stack, slot: u64, width: u64,
                     dispatch(g, cmd, "block", set, delta_width(d)/16, sequences)?
                 } else {
                     dispatch(g, cmd, "recurrence/$step", set, delta_width(d)/recurrence_channels(step, g.shuffle), sequences)?
+                }
+                if packed {
+                    dispatch(g, cmd, "gate_pack", set, d.values, n)?
+                    record_packed_gemm(g, cmd, b.out, n)?
+                    continue
                 }
                 dispatch(g, cmd, "gate", set, d.values, n)?
             },

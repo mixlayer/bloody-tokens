@@ -289,8 +289,8 @@ priv fn recurrence_shader(hidden: u64, d: DeltaSpec, batch: u64, shuffle: bool) 
     finish_shader(mut s)
 }
 
-priv fn delta_gate_shader(hidden: u64, d: DeltaSpec, eps: f32) -> Vec<u32> {
-    let s = compute_shader()
+priv fn delta_gate_shader(hidden: u64, d: DeltaSpec, eps: f32, packed: bool) -> Vec<u32> {
+    let s = storage_shader(ShaderOptions { pack_pairs: packed })
     let layout = delta_layout(hidden, d)
     let channel = s.index(s.x, d.value_dim, s.lane)
     let base = s.index(s.y, delta_width(d), channel)
@@ -307,7 +307,9 @@ priv fn delta_gate_shader(hidden: u64, d: DeltaSpec, eps: f32) -> Vec<u32> {
         let w = s.read(STATE, s.offset(s.lane, layout.norm + j*32))
         let value = s.read(OUTPUT, s.offset(z, j*32))
         let gate = if d.sigmoid_gate { s.sigmoid(value) } else { s.silu(value) }
-        s.write(INPUT, s.offset(base, j*32), s.mul(s.mul(values[j], scale), s.mul(w, gate)))
+        values[j] = s.mul(s.mul(values[j], scale), s.mul(w, gate))
+        if !packed { s.write(INPUT, s.offset(base, j*32), values[j]) }
     }
+    if packed { store_packed(mut s, delta_width(d), s.y, channel, 1, values, 32) }
     finish_shader(mut s)
 }

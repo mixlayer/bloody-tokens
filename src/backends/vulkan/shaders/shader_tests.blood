@@ -34,7 +34,9 @@ test "Vulkan shader generation" {
         verify_shader("fold", fold_shader())?
         verify_shader("predictor_embed", predictor_norm_shader(2560, 1.0e-6, true))?
         verify_shader("predictor_hidden", predictor_norm_shader(2560, 1.0e-6, false))?
-        verify_shader("norm", norm_shader(2560, 1.0e-6, true))?
+        verify_shader("norm", norm_shader(2560, 1.0e-6, true, false))?
+        verify_shader("pre_pack", norm_shader(2560, 1.0e-6, true, true))?
+        verify_shader("input_pack", norm_shader(2560, 1.0e-6, false, true))?
         verify_shader("swiglu", swiglu_shader(3584))?
         verify_shader("residual", residual_shader())?
         let d = DeltaSpec { keys: 16, values: 32, key_dim: 128, value_dim: 128, taps: 4 }
@@ -48,7 +50,8 @@ test "Vulkan shader generation" {
         verify_shader("coeff", delta_coeff_shader(2560, d))?
         verify_shader("inverse", delta_inverse_shader(d))?
         verify_shader("block", delta_block_shader(2560, d))?
-        verify_shader("gate", delta_gate_shader(2560, d, 1.0e-6))?
+        verify_shader("gate", delta_gate_shader(2560, d, 1.0e-6, false))?
+        verify_shader("gate_pack", delta_gate_shader(2560, d, 1.0e-6, true))?
         let f = FullSpec { heads: 16, kv_heads: 4, dim: 256, rotary: 64, theta: 1.0e7, gated: true }
         verify_shader("fragments", fragment_probe_shader())?
         verify_shader("flash_q", rotary_kernel(2560, f, 1.0e-6, false, true))?

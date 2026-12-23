@@ -182,3 +182,22 @@ priv fn matrix_tiles(mut s: Spirv, width: u64, m: u64, n: u64, a0: u32, b0: u32,
     s.end_loop(lp, 128)
     accum
 }
+
+// Write the next matrix's packed A tiles directly. Keep the same lane
+// assignment and FP32 reduction order as the unpacked normalization.
+// Even lanes own the low halves and get the high halves from their neighbors.
+priv fn store_packed(mut s: Spirv, width: u64, row: u32, channel: u32, axis: u32, values: [u32], step: u64) {
+    let batch = s.value(81, 3, [s.value(61, 5, [18]), axis])
+    let block = s.index(s.quot(row, s.u(16)), 8*width, s.times(batch, s.u(width)))
+    let tile = s.index(s.quot(channel, s.u(16)), 128, block)
+    let col = s.quot(s.rem(channel, s.u(16)), s.u(2))
+    let dest = s.index(s.rem(row, s.u(16)), 8, s.plus(tile, col))
+    let words: Vec<u32> = []
+    for a in values {
+        let b = s.value(346, 4, [SCOPE_SUBGROUP, a, s.u(1)])
+        words.push(pack_bf16(mut s, a, b))
+    }
+    let even = s.when(s.eq(s.rem(s.lane, s.u(2)), s.u(0)))
+    for i in 0..words.len() { s.write(INPUT, s.offset(dest, i*step*8), words[i]) }
+    s.join(even)
+}

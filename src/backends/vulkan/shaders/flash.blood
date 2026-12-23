@@ -26,34 +26,87 @@ priv fn flash_kv_shader(hidden: u64, f: FullSpec, context: u64) -> Vec<u32> {
     let state = cache_base(mut s, hidden, f, seq.slot)
     let src = s.index(group, 2*d, s.plus(state, s.times(s.lane, s.u(4))))
     let base = flash_keys(mut s, f, context, index, group)
-    let col = flash_column(mut s)
-    let lp = s.begin_loop(s.x, rows)
-    let row = s.rem(lp.index, s.u(16))
-    let tile = s.index(s.quot(lp.index, s.u(16)), 16*full_kv(f), base)
-    let dest = s.plus(tile, s.index(row, 8, col))
-    // Don't fetch outside the last context row. Zero the tail so that
+    // Two adjacent token rows supply the two halves of every V word.
+    // K is used transposed, so its words instead pair adjacent channels.
+    let pair = s.rem(s.lane, s.u(2))
+    let half = s.rem(s.quot(s.lane, s.u(2)), s.u(2))
+    let block = s.times(s.quot(s.lane, s.u(4)), s.u(128))
+    let kcol = s.index(pair, 8, half)
+    let vcol = s.index(pair, 64, s.times(half, s.u(2)))
+    let lp = s.begin_loop(s.times(s.x, s.u(2)), rows)
+    let tile = s.index(s.quot(lp.index, s.u(16)), 16*full_kv(f), s.plus(base, block))
+    let row = s.rem(lp.index, s.u(8))
+    let lower = s.rem(s.quot(lp.index, s.u(8)), s.u(2))
+    let k = s.plus(tile, s.plus(kcol, s.index(row, 16, s.times(lower, s.u(2)))))
+    let v = s.plus(tile, s.plus(vcol, s.index(row, 2, lower)))
+    // Never read past context. Clear both halves of each partial tile so
     // stale cache entries cannot contribute even through 0 * NaN.
-    let live = s.lt(lp.index, count)
-    let at = s.quot(s.index(s.pick(live, lp.index, s.u(0)), 2*full_kv(f), src), s.u(4))
-    for j in 0..(2*d/128) {
-        let v = s.read4(STATE, s.offset(at, j*32))
-        for i in 0..2 {
-            let x = s.value(81, 4, [v, (2*i).to_u32()])
-            let y = s.value(81, 4, [v, (2*i+1).to_u32()])
-            s.write(INPUT, s.offset(dest, j*1024+i), s.pickf(live, pack_bf16(mut s, x, y), s.f(0.0)))
+    let live: Vec<u32> = []
+    let at: Vec<u32> = []
+    for r in 0..2 {
+        let pos = s.offset(lp.index, r)
+        live.push(s.lt(pos, count))
+        let safe = s.pick(live[r], pos, s.u(0))
+        at.push(s.quot(s.index(safe, 2*full_kv(f), src), s.u(4)))
+    }
+    for j in 0..d/128 {
+        let values: Vec<u32> = []
+        for r in 0..2 {
+            let keys = s.read4(STATE, s.offset(at[r], j*32))
+            values.push(s.read4(STATE, s.offset(at[r], d/4+j*32)))
+            for i in 0..2 {
+                let x = s.value(81, 4, [keys, (2*i).to_u32()])
+                let y = s.value(81, 4, [keys, (2*i+1).to_u32()])
+                let word = s.pickf(live[r], pack_bf16(mut s, x, y), s.f(0.0))
+                s.write(INPUT, s.offset(k, j*1024+r*16+i*4), word)
+            }
+        }
+        for i in 0..4 {
+            let x = s.pickf(live[0], s.value(81, 4, [values[0], i.to_u32()]), s.f(0.0))
+            let y = s.pickf(live[1], s.value(81, 4, [values[1], i.to_u32()]), s.f(0.0))
+            s.write(INPUT, s.offset(v, 8*d+j*1024+i*16), pack_bf16(mut s, x, y))
         }
     }
-    s.end_loop(lp, GPU_BATCH)
+    s.end_loop(lp, GPU_BATCH*2)
     finish_shader(mut s)
+}
+
+// Store each lane's eight BF16 components together. A single vector load
+// now supplies a complete B fragment for either QK^T or PV. The device
+// probe checks the component order before enabling this path.
+priv fn flash_fragment(mut s: Spirv, at: u32, shared: bool) -> u32 {
+    let data = if shared { s.value(61, 48, [s.value(65, PANEL_PTR, [PANEL, at])]) } else { s.read4(INPUT, at) }
+    let b: u32 = 60
+    for i in 0..4 {
+        let pair = s.value(124, BF16_PAIR, [s.value(81, 4, [data, i.to_u32()])])
+        for j in 0..2 {
+            let elem = s.value(81, 28, [pair, j.to_u32()])
+            b = s.value(82, 32, [elem, b, (2*i+j).to_u32()])
+        }
+    }
+    b
+}
+
+// Align every workgroup on a KV head and a single 16-row query tile.
+// All subgroups must take the same branches around the panel barriers.
+priv fn flash_warps(f: FullSpec) -> u64 {
+    if (f.heads/f.kv_heads)%4 == 0 { 4 } else { 1 }
 }
 
 // Each subgroup streams 16-key tiles for 16 consecutive queries. Keep
 // scores, online softmax statistics and the value accumulators in registers.
-// Neighbouring subgroups use adjacent heads, sharing K and V in the cache.
+// Cycle through all queries for one KV head before moving to the next.
 priv fn flash_shader(f: FullSpec, context: u64) -> Vec<u32> {
-    let s = storage_shader(ShaderOptions { tiles: true, shuffle: true })
     let d = f.dim
-    let row = s.times(s.y, s.u(16))
+    let ratio = f.heads/f.kv_heads
+    let warps = flash_warps(f)
+    let shared = warps > 1
+    let s = storage_shader(ShaderOptions { tiles: true, shuffle: true, vector_buffer: INPUT, warps,
+        panel_vectors: if shared { 4*d } else { 0 } })
+    let warp = if shared { s.value(61, 3, [42]) } else { s.u(0) }
+    let id = s.index(s.x, warps, warp)
+    let head = s.index(s.y, ratio, s.rem(id, s.u(ratio)))
+    let row = s.times(s.quot(s.x, s.u(ratio/warps)), s.u(16))
     let stride = s.param(1)
     let seq_id = s.quot(row, stride)
     let seq = s.sequence(seq_id)
@@ -61,14 +114,13 @@ priv fn flash_shader(f: FullSpec, context: u64) -> Vec<u32> {
     let active = s.when(s.lt(start, seq.count))
     let end = s.offset(start, 16)
     let count = s.plus(seq.pos, s.pick(s.lt(end, seq.count), end, seq.count))
-    let group = s.quot(s.x, s.u(f.heads/f.kv_heads))
-    let base = flash_keys(mut s, f, context, seq_id, group)
-    let query = s.index(row, full_width(f)/2, s.times(s.x, s.u(8*d)))
+    let base = flash_keys(mut s, f, context, seq_id, s.y)
+    let query = s.index(row, full_width(f)/2, s.times(head, s.u(8*d)))
     let q: Vec<u32> = []
     let acc: Vec<u32> = []
     for j in 0..d/16 {
-        let ptr = s.value(65, 8, [INPUT, 23, s.offset(query, j*128)])
-        q.push(s.value(4457, 31, [ptr, 23, s.u(8)]))
+        let ptr = s.value(65, 52, [INPUT, 23, s.offset(s.quot(query, s.u(4)), j*32)])
+        q.push(s.value(4457, 31, [ptr, 23, s.u(2)]))
         acc.push(s.local(33, 36))
     }
     let neg = s.f(-1.0e30)
@@ -79,11 +131,26 @@ priv fn flash_shader(f: FullSpec, context: u64) -> Vec<u32> {
     let column = s.times(s.rem(s.lane, s.u(4)), s.u(2))
     let scale_log = s.f(1.4426950408889634/d.to_f32().sqrt())
     let lp = s.begin_loop(s.u(0), count)
-    let kv = s.index(lp.index, full_kv(f), base)
+    let kv = s.index(lp.index, full_kv(f)/4, s.plus(s.quot(base, s.u(4)), s.lane))
+    let src = kv
+    if shared {
+        // Prefetch one quarter of the K/V tile in each subgroup. Wait for
+        // all consumers of the previous tile before reusing the panel.
+        let offset = s.times(warp, s.u(32))
+        let data: Vec<u32> = []
+        for j in 0..d/8/warps {
+            data.push(s.read4(INPUT, s.offset(s.plus(kv, offset), j*32*warps)))
+        }
+        s.emit(224, [30, 30, s.u(0x108)])
+        for j in 0..data.len() {
+            s.put(s.value(65, PANEL_PTR, [PANEL, s.offset(s.plus(s.lane, offset), j*32*warps)]), data[j])
+        }
+        s.emit(224, [30, 30, s.u(0x108)])
+        src = s.lane
+    }
     let scores: u32 = 36
     for j in 0..d/16 {
-        let ptr = s.value(65, 8, [INPUT, 23, s.offset(kv, j*128)])
-        let k = s.value(4457, 32, [ptr, 24, s.u(8)])
+        let k = flash_fragment(mut s, s.offset(src, j*32), shared)
         scores = s.value(4459, 33, [q[j], k, scores])
     }
     let alpha: Vec<u32> = []
@@ -116,8 +183,7 @@ priv fn flash_shader(f: FullSpec, context: u64) -> Vec<u32> {
     }
     let scale = fragment_scale(mut s, alpha[0], alpha[1])
     for j in 0..d/16 {
-        let ptr = s.value(65, 8, [INPUT, 23, s.offset(kv, 8*d+j*128)])
-        let v = s.value(4457, 32, [ptr, 23, s.u(8)])
+        let v = flash_fragment(mut s, s.offset(src, 2*d+j*32), shared)
         let prev = s.value(133, 33, [s.value(61, 33, [acc[j]]), scale])
         s.put(acc[j], s.value(4459, 33, [p, v, prev]))
     }
@@ -127,7 +193,7 @@ priv fn flash_shader(f: FullSpec, context: u64) -> Vec<u32> {
     let a = s.divide(s.f(1.0), s.shuffle_sum(s.getf(masses[0]), 4))
     let b = s.divide(s.f(1.0), s.shuffle_sum(s.getf(masses[1]), 4))
     let norm = fragment_scale(mut s, a, b)
-    let dest = s.index(row, full_width(f), s.index(s.x, d, s.u(partial_offset(f))))
+    let dest = s.index(row, full_width(f), s.index(head, d, s.u(partial_offset(f))))
     for j in 0..d/16 {
         let result = s.value(133, 33, [s.value(61, 33, [acc[j]]), norm])
         let out = s.value(65, 8, [OUTPUT, 23, s.offset(dest, j*16)])

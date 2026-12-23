@@ -2,6 +2,8 @@ namespace bloody_tokens
 
 // SPV_KHR_cooperative_matrix. The device query guarantees 16x16x16
 // subgroup operations with BF16 multiplicands and FP32 accumulation.
+priv const BF16_PAIR: u32 = 61
+
 priv fn matrix_types(mut s: Spirv) {
     s.emit(22, [28, 16, 0]) // BFloat16KHR
     s.emit(43, [3, 29, 16])
@@ -12,6 +14,7 @@ priv fn matrix_types(mut s: Spirv) {
     s.emit(32, [34, 7, 33])
     s.emit(43, [4, 35, 0])
     s.emit(44, [33, 36, 35])
+    s.emit(23, [BF16_PAIR, 28, 2]) // one packed BF16 pair
     s.emit(43, [28, 58, 0])
     s.emit(44, [31, 59, 58])
     s.emit(44, [32, 60, 58])

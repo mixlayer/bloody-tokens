@@ -127,11 +127,13 @@ The [projection planner](src/backends/vulkan/plan.blood) chooses matrix tiles fr
 
 For dense models, Blood [checks the GPU’s matrix layout](src/backends/vulkan/shaders/fragments.blood) at startup before using kernels that access individual tile elements. The planner selects kernels automatically based on head dimensions, subgroup support and available storage buffer range.
 
-- At a padded width of 128 rows per sequence, [tiled attention](src/backends/vulkan/shaders/flash.blood) starts processing 16 queries and 16 keys at a time. It uses temporary BF16 tiles, an online FP32 softmax and FP32 accumulators. The persistent key/value cache stays FP32.
+- At a padded width of 128 rows per sequence, [tiled attention](src/backends/vulkan/shaders/flash.blood) starts processing 16 queries and 16 keys at a time. It uses temporary BF16 tiles, an online FP32 softmax and FP32 accumulators. Four query heads sharing a KV head can read a single tile from workgroup memory. The persistent key/value cache stays FP32.
 - With at least 128 padded rows across a dense batch, [normalization](src/backends/vulkan/shaders/dense.blood) and [DeltaNet gating](src/backends/vulkan/shaders/delta.blood) pack the next matrix’s BF16 input tiles directly. This skips an FP32 write and a separate packing pass.
 - At 128 padded rows per sequence, [DeltaNet](src/backends/vulkan/shaders/delta_block.blood) solves the dependencies within each 16-token block, then updates the FP32 recurrent state once per block. Two BF16 terms retain more of the state’s precision in the matrix products.
 - With at least 256 padded rows across a batch, the [fused gate and up projection](src/backends/vulkan/shaders/gemm_shared.blood) applies SwiGLU in registers and writes packed BF16 tiles directly for the down projection.
 - When a single request uses Qwen’s tied-embedding predictor, [full 1,024-token chunks before the last chunk](src/backends/vulkan/predictor.blood) only need to populate its key/value cache. The GPU gathers and normalizes the predictor inputs and skips the attention result and feed-forward layer. The final chunk runs the full predictor when a draft is needed.
+
+The native Blood kernels draw on [FlashInfer’s shared KV tiling](https://github.com/flashinfer-ai/flashinfer/blob/main/include/flashinfer/attention/prefill.cuh) and [Triton’s workgroup ordering for cache reuse](https://triton-lang.org/main/getting-started/tutorials/03-matrix-multiplication.html). Blood generates SPIR-V directly and has no runtime dependency on either library.
 
 With multiple slots, the GPU scheduler allows up to 2 ms for simultaneous requests to arrive. It batches up to four compatible requests, keeps their caches and sampling parameters separate, and skips clients waiting for a socket write. Greedy and sampled requests form separate groups. If a combined cache exceeds the device storage buffer range, the scheduler interleaves individual requests.
 

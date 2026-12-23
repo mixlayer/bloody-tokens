@@ -373,7 +373,7 @@ priv fn record_stack(g: Device, c: Decoder, stack: Stack, slot: u64, width: u64,
                 let heads = attention_heads(f)
                 if flash {
                     dispatch(g, cmd, "flash_kv", set, GPU_BATCH, sequences*f.kv_heads)?
-                    dispatch(g, cmd, "flash", set, f.heads, n/16)?
+                    dispatch(g, cmd, "flash", set, n/16*(f.heads/f.kv_heads)/flash_warps(f), f.kv_heads)?
                     dispatch(g, cmd, "flash_out", set, f.heads, n)?
                 } else if n >= 128 && heads > 1 {
                     dispatch(g, cmd, "grouped_attention", set, n, f.heads*PREFILL_PARTS/heads)?

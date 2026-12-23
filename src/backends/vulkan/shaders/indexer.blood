@@ -1,33 +1,46 @@
 namespace bloody_tokens
 
-// Index keys follow the ordinary KV rows in each slot. After the last
-// token of a group arrives its first key becomes the compressed key.
-priv fn index_compress_shader(hidden: u64, f: FullSpec, eps: f32, paged: bool) -> Vec<u32> {
+// One subgroup per touched index group reads raw keys directly from the
+// projection. Across dispatches the unfinished group holds its FP32 sum.
+// Only a complete group is normalized, rotated and visible to scoring.
+priv fn index_compress_shader(hidden: u64, f: FullSpec, eps: f32, paged: bool,
+    seal: SealLayout = SealLayout {}) -> Vec<u32> {
     let s = storage_shader(ShaderOptions { paged })
     let q = f.index
     let stride = s.param(1)
     let seq = s.sequence(s.quot(s.y, stride))
     let row = s.rem(s.y, stride)
     let live = s.when(s.lt(row, seq.count))
-    let n = s.offset(s.plus(seq.pos, row), 1)
-    let ready = s.when(s.eq(s.rem(n, s.u(q.ratio)), s.u(0)))
-    let pos = s.minus(n, s.u(q.ratio))
-    let keys: Vec<CacheRow> = []
-    for j in 0..q.ratio {
-        keys.push(cache_row(mut s, hidden, f, seq.slot, s.offset(pos, j), true))
+    let token = s.plus(seq.pos, row)
+    let prior = s.rem(token, s.u(q.ratio))
+    let first = s.when(s.value(166, 2, [s.eq(row, s.u(0)), s.eq(prior, s.u(0))]))
+    let pos = s.minus(token, prior)
+    let key = cache_row(mut s, hidden, f, seq.slot, pos, true, seal)
+    let base = s.plus(key.offset, s.lane)
+    let sums: Vec<u32> = []
+    for i in 0..q.dim/32 { sums.push(s.local(4, s.f(0.0))) }
+    let pending = s.when(s.lt(s.u(0), prior))
+    for i in 0..sums.len() {
+        s.put(sums[i], cache_read(mut s, key, s.offset(base, i*32)))
     }
+    s.join(pending)
+    let left = s.minus(s.u(q.ratio), prior)
+    let count = s.minus(seq.count, row)
+    let take = s.pick(s.lt(count, left), count, left)
+    let lp = s.begin_loop(s.u(0), take)
+    let raw = s.index(s.plus(s.y, lp.index), full_rows(f), s.offset(s.lane, full_rows(f)-q.dim))
+    for i in 0..sums.len() {
+        s.put(sums[i], s.add(s.getf(sums[i]), s.read(OUTPUT, s.offset(raw, i*32))))
+    }
+    s.end_loop(lp, 1)
+    let complete = s.when(s.eq(take, left))
     let values: Vec<u32> = []
-    for i in 0..q.dim/32 {
-        let v = s.f(0.0)
-        for key in keys {
-            v = s.add(v, cache_read(mut s, key, s.offset(s.plus(key.offset, s.lane), i*32)))
-        }
-        values.push(s.mul(v, s.f(1.0/q.ratio.to_f32())))
-    }
+    for sum in sums { values.push(s.mul(s.getf(sum), s.f(1.0/q.ratio.to_f32()))) }
     normalize_rotate(mut s, f, hidden, eps, pos, kv_offset(hidden, f)-q.dim, mut values)
-    let base = s.plus(keys[0].offset, s.lane)
-    for i in 0..values.len() { cache_write(mut s, keys[0], s.offset(base, i*32), values[i]) }
-    s.join(ready)
+    for i in 0..sums.len() { s.put(sums[i], values[i]) }
+    s.join(complete)
+    for i in 0..sums.len() { cache_write(mut s, key, s.offset(base, i*32), s.getf(sums[i])) }
+    s.join(first)
     s.join(live)
     finish_shader(mut s)
 }
@@ -36,7 +49,8 @@ priv fn index_compress_shader(hidden: u64, f: FullSpec, eps: f32, paged: bool) -
 // vectors. The common factor 1/sqrt(dim) does not change the ranking.
 priv const INDEX_WORKERS: u64 = 64
 
-priv fn index_score_shader(hidden: u64, f: FullSpec, eps: f32, paged: bool) -> Vec<u32> {
+priv fn index_score_shader(hidden: u64, f: FullSpec, eps: f32, paged: bool,
+    seal: SealLayout = SealLayout {}) -> Vec<u32> {
     let s = storage_shader(ShaderOptions { paged })
     let q = f.index
     let stride = s.param(1)
@@ -56,7 +70,7 @@ priv fn index_score_shader(hidden: u64, f: FullSpec, eps: f32, paged: bool) -> V
     }
     let scores = s.times(s.y, s.quot(s.param(0), s.u(q.ratio)))
     let lp = s.begin_loop(s.x, groups)
-    let keys = cache_row(mut s, hidden, f, seq.slot, s.times(lp.index, s.u(q.ratio)), true)
+    let keys = cache_row(mut s, hidden, f, seq.slot, s.times(lp.index, s.u(q.ratio)), true, seal)
     let at = s.plus(keys.offset, s.lane)
     let score = s.f(0.0)
     let key: Vec<u32> = []

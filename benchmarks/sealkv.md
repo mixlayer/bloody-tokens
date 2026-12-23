@@ -8,7 +8,7 @@ make build
 ./bloody-tokens --kv-cache sealkv4 --serve 8080
 ```
 
-The same option works with prefix reuse, verified MTP and multiple HTTP slots. It requires Vulkan subgroup shuffles and a dense model with 128- or 256-channel attention heads. CPU, indexed attention and MoE models reject this option. No CUDA build, model conversion or external codebook is needed.
+The same option works with prefix reuse, multiple HTTP slots and verified MTP on models that support it. It requires Vulkan subgroup shuffles and 128- or 256-channel attention heads. Dense Qwen3 and Qwen3.5 models and [Qwen4 indexed attention](../QWEN4.md#sealkv) are supported. CPU inference uses FP32. No CUDA build, model conversion or external codebook is needed.
 
 ## Qwen3.5-4B on NVIDIA GB10
 
@@ -50,6 +50,7 @@ The test tokenizes the raw text without a chat template, prefills 8,192 tokens a
 ```sh
 make shaders
 QWEN_TEST_DEVICE=gpu BLOOD_NO_VERDICT_CACHE=1 blood test --release --timeout 180 --show-output -k SealKV
+QWEN_TEST_DEVICE=gpu QWEN_TEST_MODEL=Qwen4-35B-A3B BLOOD_NO_VERDICT_CACHE=1 blood test --release --timeout 300 --show-output -k 'SealKV checkpoint replay'
 data=$(mktemp -d)
 curl -fL https://huggingface.co/datasets/ggml-org/ci/resolve/927b3642933080f1b0e811e2f916e14c292992f9/wikitext-2-raw-v1.zip -o "$data/wiki.zip"
 unzip -p "$data/wiki.zip" wikitext-2-raw/wiki.test.raw > "$data/wiki.test.raw"

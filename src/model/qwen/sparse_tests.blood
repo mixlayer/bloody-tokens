@@ -17,6 +17,13 @@ test "Vulkan shader generation for sparse experts and stream mixers" {
         verify_shader("paged_index_write", rotary_kernel(2048, f, 1.0e-6, true, false, true))?
         verify_shader("index_select", index_select_shader(f))?
         verify_shader("indexed_attention", attention_shader(2048, f))?
+        let seal = seal_layout(2048, f, 8192, 4)
+        for paged in [true, false] {
+            verify_shader("seal_index_compress_$paged", index_compress_shader(2048, f, 1.0e-6, paged, seal))?
+            verify_shader("seal_index_score_$paged", index_score_shader(2048, f, 1.0e-6, paged, seal))?
+            verify_shader("seal_index_prefill_$paged", attention_kernel(2048, f, PREFILL_PARTS, 4, true, paged, seal))?
+            verify_shader("seal_index_decode_$paged", attention_kernel(2048, f, SEAL_PARTS, 4, true, paged, seal))?
+        }
         verify_shader("route", route_shader(c))?
         verify_shader("expert_sum", expert_sum_shader(c, false))?
         verify_shader("bucket", bucket_shader(c))?

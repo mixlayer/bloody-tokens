@@ -15,7 +15,6 @@ priv fn attention_heads(f: FullSpec) -> u64 {
 }
 
 priv fn kv_offset(hidden: u64, f: FullSpec) -> u64 { hidden + 2*f.dim + f.rotary/2 + 2*f.index.dim }
-priv fn cache_width(f: FullSpec) -> u64 { 2*full_kv(f) + f.index.dim }
 
 // Store each lane's four successive components together. Both prefill
 // and decode can then read a whole 128-channel strip in one vector load
@@ -91,16 +90,6 @@ priv fn rotary_kernel(hidden: u64, f: FullSpec, eps: f32, key: bool, tiled: bool
             s.join(active)
             return finish_shader(mut s)
         }
-    }
-    if key && f.index.budget > 0 {
-        let first = s.when(s.eq(s.x, s.u(0)))
-        let keys = cache_row(mut s, hidden, f, seq.slot, pos, true)
-        let base = s.plus(keys.offset, s.lane)
-        for j in 0..f.index.dim/32 {
-            let raw = s.read(OUTPUT, s.offset(row, full_rows(f)-f.index.dim+j*32))
-            cache_write(mut s, keys, s.offset(base, j*32), raw)
-        }
-        s.join(first)
     }
     if tiled {
         let block = s.index(s.quot(s.y, s.u(16)), 8*full_width(f), s.times(s.x, s.u(8*d)))

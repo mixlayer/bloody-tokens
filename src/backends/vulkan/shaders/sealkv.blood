@@ -60,9 +60,7 @@ priv fn seal_record(mut s: Spirv, layout: SealLayout, f: FullSpec, slot: u32, to
     let base = s.u(layout.packed)
     let page: u32 = 0
     if s.paged {
-        let pages = s.quot(s.offset(s.param(0), KV_PAGE-1), s.u(KV_PAGE))
-        let id = s.plus(s.times(slot, pages), s.quot(row, s.u(KV_PAGE)))
-        page = page_pointer(mut s, s.index(id, 4, base))
+        page = cache_page(mut s, layout.packed, slot, row)
         base = s.u(0)
         row = s.rem(row, s.u(KV_PAGE))
     } else {

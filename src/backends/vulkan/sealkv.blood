@@ -41,6 +41,7 @@ priv struct SealLayout {
     reply: u64 = 0,
     packed: u64 = 0,
     packed_stride: u64 = 0,
+    index_offset: u64 = 0,
 }
 
 priv fn seal_layout(hidden: u64, f: FullSpec, context: u64, slots: u64) -> SealLayout {
@@ -51,13 +52,16 @@ priv fn seal_layout(hidden: u64, f: FullSpec, context: u64, slots: u64) -> SealL
     let reply = std.num.min(context, SEAL_PREFIX+SEAL_PROMPT_RING)
     let tail = std.num.min(std.num.max(context, SEAL_PREFIX)-SEAL_PREFIX, SEAL_REPLY_RING)
     let dense_stride = (reply+tail)*full_kv(f)
+    let index_offset = seal_words(f, sealed_rows(context))
     SealLayout { table, dense, dense_stride, reply, packed: dense+slots*dense_stride,
-        packed_stride: seal_words(f, sealed_rows(context)) }
+        index_offset, packed_stride: index_offset+index_words(f, context) }
 }
 
 priv fn seal_supported(c: Decoder) -> bool {
     let f = c.full
-    c.experts.count == 0 && f.index.budget == 0 && (f.dim == 128 || f.dim == 256) && f.kv_heads > 0
+    let dense = c.experts.count == 0 && f.index.budget == 0
+    let indexed = c.arch == .Qwen4Moe && f.index.budget > 0 && f.index.ratio > 0
+    (dense || indexed) && (f.dim == 128 || f.dim == 256) && f.kv_heads > 0
 }
 
 // Fold the 10-bit CPTC permutation into the 64 E2M5-rounded Gaussian

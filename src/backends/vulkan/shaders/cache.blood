@@ -28,25 +28,40 @@ priv fn page_pointer(mut s: Spirv, table: u32) -> u32 {
     s.value(124, PAGE_PTR, [pair])
 }
 
-// The optional index keys follow the full KV rows in each page. Offsets
-// count FP32 words here and are converted to vec4 indices by vector loads.
-priv fn cache_row(mut s: Spirv, hidden: u64, f: FullSpec, slot: u32, token: u32, index: bool) -> CacheRow {
-    let base = s.u(kv_offset(hidden, f))
-    let size = s.param(0)
+priv fn cache_page(mut s: Spirv, table: u64, slot: u32, token: u32) -> u32 {
+    let pages = s.quot(s.offset(s.param(0), KV_PAGE-1), s.u(KV_PAGE))
+    let id = s.plus(s.times(slot, pages), s.quot(token, s.u(KV_PAGE)))
+    page_pointer(mut s, s.index(id, 4, s.u(table)))
+}
+
+// Index keys follow the KV records in each slot or page. Use the first
+// token of a group to locate it even if the group straddles a page.
+priv fn cache_row(mut s: Spirv, hidden: u64, f: FullSpec, slot: u32, token: u32, index: bool,
+    seal: SealLayout = SealLayout {}) -> CacheRow {
+    let packed = seal.table != 0
+    let table = if packed { seal.packed } else { kv_offset(hidden, f) }
+    let base = s.u(0)
     let pos = token
     let page: u32 = 0
     if s.paged {
-        let pages = s.quot(s.offset(size, KV_PAGE-1), s.u(KV_PAGE))
-        let id = s.plus(s.times(slot, pages), s.quot(token, s.u(KV_PAGE)))
-        page = page_pointer(mut s, s.index(id, 4, base))
-        base = s.u(0)
-        size = s.u(KV_PAGE)
-        pos = s.rem(token, size)
+        page = cache_page(mut s, table, slot, token)
+        pos = s.rem(token, s.u(KV_PAGE))
+        if index { base = s.u(if packed { seal_words(f, KV_PAGE) } else { KV_PAGE*2*full_kv(f) }) }
+    } else if packed {
+        base = s.index(slot, seal.packed_stride, s.u(table+seal.index_offset))
     } else {
-        base = s.index(s.times(slot, size), cache_width(f), base)
+        let size = s.param(0)
+        let kv = s.times(size, s.u(2*full_kv(f)))
+        let stride = kv
+        if f.index.budget > 0 {
+            let groups = s.quot(s.offset(size, f.index.ratio-1), s.u(f.index.ratio))
+            stride = s.index(groups, f.index.dim, kv)
+        }
+        base = s.offset(s.times(slot, stride), table)
+        if index { base = s.plus(base, kv) }
     }
     let offset = if index {
-        s.index(pos, f.index.dim, s.index(size, 2*full_kv(f), base))
+        s.index(s.quot(pos, s.u(f.index.ratio)), f.index.dim, base)
     } else { s.index(pos, 2*full_kv(f), base) }
     CacheRow { page, offset }
 }

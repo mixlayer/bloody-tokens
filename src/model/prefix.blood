@@ -18,8 +18,8 @@ priv const PREFIX_TAIL: u64 = 8
 priv fn prefix_boundary(tokens: u64, stride: u64, index_ratio: u64) -> u64 {
     if tokens <= PREFIX_TAIL { return 0 }
     let end = (tokens-PREFIX_TAIL)/stride*stride
-    // Completing a group replaces its first raw key on Vulkan. Stop at a
-    // complete group so later writes cannot change the saved index.
+    // Completing a group replaces its running sum with the index key.
+    // Stop at a complete group so later writes cannot change the saved index.
     while index_ratio > 0 && end%index_ratio != 0 { end -= stride }
     end
 }

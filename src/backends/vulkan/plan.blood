@@ -70,8 +70,8 @@ priv fn configure_kernels(mut g: Device, c: Decoder) needs { Vk, std.Unsafe } fa
     install(mut g, "residual", residual_shader())?
     if c.layers.contains(.Full) || c.predictor {
         if c.full.index.budget > 0 && g.context >= c.full.index.budget+c.full.index.ratio {
-            install(mut g, "index_compress", index_compress_shader(h, c.full, c.epsilon, paged))?
-            install(mut g, "index_score", index_score_shader(h, c.full, c.epsilon, paged))?
+            install(mut g, "index_compress", index_compress_shader(h, c.full, c.epsilon, paged, g.seal))?
+            install(mut g, "index_score", index_score_shader(h, c.full, c.epsilon, paged, g.seal))?
             install(mut g, "index_select", index_select_shader(c.full))?
         }
         let seal = g.seal
@@ -301,7 +301,7 @@ priv fn bind_gpu_block(mut g: Device, c: Decoder, mut b: Block) needs { Vk, std.
             if g.sealkv {
                 for w in 0..SEAL_TABLE { data.push_u32_le(seal_code(w).to_bits()) }
                 g.seal.packed + g.seal.packed_stride*slots
-            } else { kv_offset(c.hidden, c.full) + g.context*cache_width(c.full)*slots }
+            } else { kv_offset(c.hidden, c.full) + cache_words(c.full, g.context)*slots }
         },
         .Delta { conv, decay, bias, norm } => {
             let d = c.delta

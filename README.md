@@ -142,6 +142,7 @@ Each process loads one checkpoint directory (`--model`). The loader reads `confi
 | `--mtp-steps N` | `3` | GPU draft steps per single greedy request (`1` or `3`; batched/CPU use at most `1`; disabled when `temperature > 0`) |
 | `--full-draft-head` | `false` | Use BF16 instead of the compact INT8 draft head (~625 MiB on 4B) for MTP proposals |
 | `--no-mtp` | `false` | Disable multi-token prediction and skip loading the predictor |
+| `--kv-cache` | `fp32` | Select `fp32` or [`sealkv4`](benchmarks/sealkv.md) for lossy 4-bit attention caching on NVIDIA Vulkan, including [Qwen4](QWEN4.md#sealkv) |
 | `--no-prefix-cache` | `false` | Reprocess the full prompt every turn and retain no reusable prefix state |
 | `--threads N` | `20` | Max CPU inference threads (`1..512`; pool can also be capped via `BLOOD_THREADS`) |
 
@@ -158,7 +159,7 @@ Chat and the HTTP server reuse matching prompt prefixes in memory by default. Qw
 - Keep sending the full conversation history. Blood tokenizes it with the chat template, matches every token ID against saved checkpoints in [src/api/prefix.blood](src/api/prefix.blood), and processes only the new tail.
 - Each slot holds one rolling checkpoint in memory. The server picks the longest matching idle slot, falling back to an empty or least-recently-used idle slot (shared across all clients of the process).
 - Responses report `usage.input_tokens_details.cached_tokens` (skipped tokens) and `cache_write_tokens` (newly retained tokens), both counted in `usage.input_tokens`. A few tokens at the boundary are normally replayed as the previous reply enters history.
-- Reusing live FP32 buffers guarantees bit-exact replay with no compression or decompression overhead (unlike lossy low-bit KV quantization such as [SealKV](https://arxiv.org/abs/2612.02036)).
+- Prefix reuse works with both cache formats. The default `fp32` keeps full-precision attention rows. The optional `sealkv4` compresses older rows and can change the reply.
 - Qwen4 checkpoints end at a complete attention index group and preserve the two preceding token IDs and lexical convolution history. Switching between short and tiled GPU prefill can cause a cache miss. See the [Qwen4 measurements](QWEN4.md#prefix-caching).
 
 ## Benchmarks (NVIDIA GB10)

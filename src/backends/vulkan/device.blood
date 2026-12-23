@@ -159,7 +159,7 @@ priv fn gpu_pipeline(g: Device, code: [u32]) -> u64 needs { Vk, std.Unsafe } fai
 priv fn open_gpu(mut g: Device, cfg: Decoder, context: u64, slots: u64) needs { Vk, VkExtension, std.Unsafe } fails { ModelError } {
     validate_gpu(cfg)?
     if g.sealkv && !seal_supported(cfg) {
-        fail bad_model("SealKV requires dense attention with 128- or 256-channel heads and no indexer")
+        fail bad_model("SealKV requires dense or Qwen4 indexed attention with 128- or 256-channel heads")
     }
     g.scratch = Vk.alloc(65536)
     if g.scratch == 0 { fail bad_model("Cannot allocate Vulkan scratch space") }
@@ -214,8 +214,8 @@ priv fn open_gpu(mut g: Device, cfg: Decoder, context: u64, slots: u64) needs { 
     g.compact = g.compact && cfg.predictor
     g.slots = slots
     if cfg.layers.contains(.Delta) && delta_rows(cfg.delta)%16 != 0 { g.tiles = false }
-    let kv = kv_offset(cfg.hidden, cfg.full) + context*cache_width(cfg.full)*slots
-    let single = kv_offset(cfg.hidden, cfg.full)+context*cache_width(cfg.full)
+    let kv = kv_offset(cfg.hidden, cfg.full) + cache_words(cfg.full, context)*slots
+    let single = kv_offset(cfg.hidden, cfg.full)+cache_words(cfg.full, context)
     if g.sealkv {
         let layout = seal_layout(cfg.hidden, cfg.full, context, slots)
         kv = layout.packed+slots*layout.packed_stride

@@ -14,6 +14,26 @@ priv struct CachePages {
 
 priv fn page_count(tokens: u64) -> u64 { (tokens+KV_PAGE-1)/KV_PAGE }
 
+// Each group has one FP32 index vector, including the unfinished group.
+priv fn index_words(f: FullSpec, tokens: u64) -> u64 {
+    let q = f.index
+    if q.budget == 0 { 0 } else { (tokens+q.ratio-1)/q.ratio*q.dim }
+}
+
+priv fn cache_words(f: FullSpec, tokens: u64) -> u64 {
+    tokens*2*full_kv(f) + index_words(f, tokens)
+}
+
+priv fn cache_page_words(f: FullSpec, sealkv: bool) -> u64 {
+    if sealkv { seal_words(f, KV_PAGE) + index_words(f, KV_PAGE) } else { cache_words(f, KV_PAGE) }
+}
+
+priv fn cache_pages(f: FullSpec, sealkv: bool, end: u64) -> u64 {
+    // Index positions are absolute. They need storage even while K and V
+    // are still protected in the prefix and tail rings.
+    page_count(if sealkv && f.index.budget == 0 { sealed_rows(end) } else { end })
+}
+
 priv fn bind_cache(mut g: Device, data: [u8], slots: u64) -> u64 needs { Vk, std.Unsafe } fails { ModelError } {
     // Each address occupies a vec4, so scalar and vector shaders can both
     // access the table using the same binding as the normalization weights.
@@ -31,9 +51,9 @@ priv fn ensure_cache(mut g: Device, f: FullSpec, slot: u64, end: u64)
     needs { Vk, VkExtension, std.Unsafe } fails { ModelError } {
     if g.pages.address_fn == 0 || g.pages.tables.is_empty() { return }
     let layers = g.pages.tables.len()/g.slots
-    let bytes = if g.sealkv { seal_words(f, KV_PAGE)*4 } else { KV_PAGE*cache_width(f)*4 }
-    let tokens = if g.sealkv { sealed_rows(end) } else { end }
-    while g.pages.counts[slot] < page_count(tokens) {
+    let bytes = cache_page_words(f, g.sealkv)*4
+    let pages = cache_pages(f, g.sealkv, end)
+    while g.pages.counts[slot] < pages {
         let page = g.pages.counts[slot]
         // Group layers into allocations, staying below the device's
         // per-buffer limit even for models with many full-attention layers.

@@ -35,6 +35,18 @@ Chat and the Responses API reuse matching prompt prefixes by default on CPU and 
 
 Each slot keeps one [rolling checkpoint](README.md#prefix-caching). Qwen4 saves the previous two token IDs, lexical convolution history and DeltaNet state at a complete index group. The matching KV rows and compressed keys stay in place. The extra recurrent and convolution state costs about 63 MiB per Vulkan slot.
 
+## SealKV
+
+On NVIDIA Vulkan devices with subgroup shuffles, use `--kv-cache sealkv4` in chat or server mode to reduce memory use for long conversations.
+
+```sh
+./bloody-tokens --model models/Qwen4-35B-A3B --device gpu --kv-cache sealkv4 --serve 8080
+```
+
+[SealKV](benchmarks/sealkv.md) compresses older attention keys and values to 4 bits. Qwen4 keeps the selection index in FP32, with one vector per four tokens. Each query looks up the selected token positions before reading the compressed rows or the protected BF16 rows. Prefix reuse stays enabled by default. Add `--no-prefix-cache` to turn off reuse while keeping compression.
+
+Across all ten indexed attention layers, a 4,096-token page uses **27.03 MiB** with SealKV and **165 MiB** with FP32, including the selection index. These figures come from the allocation layout. They exclude the fixed buffers, weights, recurrent state and scratch space. SealKV is lossy and can change the generated text. The benchmarks below used the default `fp32` cache.
+
 ## Execution
 
 The [configuration](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/c93e56b88723044caa5fb44d752795e41f7a0cc8/config.json) selects 30 Gated DeltaNet layers and 10 indexed attention layers. Each layer mixes four residual streams, runs eight of 256 routed experts and gates a shared expert. On Vulkan, the router, expert projections, attention, token selection and sampling run on the GPU. During prompt processing, the GPU groups tokens by expert so cooperative matrix operations can reuse the weights. Decoding uses BF16 matrix-vector products with FP32 accumulation.

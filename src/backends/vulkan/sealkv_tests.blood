@@ -24,7 +24,7 @@ test "SealKV layout matches K4V4 and covers speculative stage boundaries" {
     }
 }
 
-test "SealKV only accepts supported dense attention layouts" {
+test "SealKV supports dense and Qwen4 indexed attention layouts" {
     let c = decoder_config(TEST_CONFIG, "probe")?
     for dim in [128u64, 256, 64, 192] {
         c.full.dim = dim
@@ -36,6 +36,86 @@ test "SealKV only accepts supported dense attention layouts" {
     c.full.index.budget = 0
     c.experts.count = 8
     assert !seal_supported(c)
+    let qwen4 = decoder_config(SPARSE_TEST_CONFIG, "qwen4")?
+    assert seal_supported(qwen4)
+    qwen4.full.dim = 64
+    assert !seal_supported(qwen4)
+}
+
+test "Qwen4 SealKV keeps FP32 index groups separate from packed KV" {
+    let c = decoder_config(SPARSE_TEST_CONFIG, "qwen4")?
+    let f = c.full
+    let l = seal_layout(c.hidden, f, 4097, 4)
+    assert l.table == kv_offset(c.hidden, f)
+    assert l.packed == l.dense+4*l.dense_stride
+    assert l.index_offset == seal_words(f, sealed_rows(4097))
+    assert l.packed_stride == l.index_offset + 1025*128
+    assert cache_page_words(f, true) == KV_PAGE*(141+32)
+    assert cache_page_words(f, false) == KV_PAGE*(1024+32)
+    assert seal_layout(c.hidden, f, 384, 1).packed_stride == 96*128
+    // The new page receives an index key before any KV records are sealed there.
+    assert page_count(sealed_rows(KV_PAGE+1)) == 1
+    assert cache_pages(f, true, KV_PAGE+1) == 2
+    assert cache_pages(f, true, 1) == 1
+    let dense = decoder_config(TEST_CONFIG, "dense")?
+    assert cache_pages(dense.full, true, 384) == 0
+    assert cache_pages(dense.full, true, KV_PAGE+1) == 1
+}
+
+// Split the second group after one row. Its sum is positive only if the
+// first dispatch's contribution survives. The two queries have opposite
+// signs in a non-rotary channel and should select opposite groups.
+priv fn check_index_groups(c: Decoder, sealkv: bool) needs { Vk, VkExtension, std.Unsafe } fails { ModelError } {
+    let g = Device { sealkv }
+    defer close_gpu(g)
+    open_gpu(mut g, c, 513, 2)?
+    let f = c.full
+    let weights = std.bytes.Bytes.new()
+    push_weights(mut weights, Vec.filled<f32>(kv_offset(c.hidden, f), 1.0))
+    let words = if sealkv { g.seal.packed+2*g.seal.packed_stride }
+        else { kv_offset(c.hidden, f)+2*cache_words(f, g.context) }
+    let set = bind_storage(mut g, 4*words, weights.view_of())?
+    let params = std.ffi.MutPtr.from_raw<u32>(g.params.ptr)
+    params.write_at(0, g.context.to_u32())
+    params.write_at(SEQUENCES+2, 1)
+    let rows = full_rows(f)
+    let pos: u64 = 0
+    for n in [5u64, 4] {
+        let x = zeros(n*rows)
+        for i in 0..n {
+            let last = (i+1)*rows-1
+            x[last] = if pos+i == 4 { 4.0 } else { -1.0 }
+            x[last-f.index.dim] = if pos+i == 7 { 1.0 } else { -1.0 }
+        }
+        upload_vector(g.output, x)
+        params.write_at(1, n.to_u32())
+        params.write_at(SEQUENCES, pos.to_u32())
+        params.write_at(SEQUENCES+3, n.to_u32())
+        let cmd = begin_commands(g)?
+        dispatch(g, cmd, "index_compress", set, 1, n)?
+        dispatch(g, cmd, "index_score", set, INDEX_WORKERS, n)?
+        dispatch(g, cmd, "index_select", set, 1, n)?
+        assert submit(g, end_commands(cmd)?)
+        pos += n
+    }
+    let out = std.ffi.MutPtr.from_raw<u32>(g.output.ptr)
+    assert out.read_at(selection_offset(f)+2) == 1
+    assert out.read_at(selection_offset(f)+3) == 0
+}
+
+test "Vulkan Qwen4 index selection across a partial group with FP32 and SealKV" {
+    let c = decoder_config(SPARSE_TEST_CONFIG, "qwen4")?
+    c.full.index.budget = 4
+    provide { std.sys.Host } {
+        if std.sys.Env.var("QWEN_TEST_DEVICE") == .Some("gpu") {
+            provide { std.Unsafe } {
+                provide { Vk, VkExtension } {
+                    check_index_groups(c, false)?
+                    check_index_groups(c, true)?
+                }
+            }
+        }
+    }
 }
 
 test "SealKV expands the L=10 reconstruction table" {

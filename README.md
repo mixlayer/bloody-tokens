@@ -194,15 +194,15 @@ A separate full-window check used the official 4B model, a single GPU slot and t
 
 ### Time to first text
 
-These earlier measurements use the official Qwen3.5-4B BF16 checkpoint, an 8,192-token context and a single streaming client over loopback. Blood ran with `--serve 0 --device gpu --context 8192 --parallel 4 --mtp-steps 3`. Each entry is the median of three warm requests, timed from sending the request to receiving the first nonempty text delta. Each request asked for eight greedy tokens with thinking disabled and no cross-request prefix reuse. Use `--no-prefix-cache` to repeat this comparison.
+These measurements use the official Qwen3.5-4B BF16 checkpoint, an 8,192-token context and a single streaming client over loopback. Blood ran with `--serve 0 --device gpu --context 8192 --parallel 4 --mtp-steps 3`. Each entry is the median of three warm requests, timed from sending the request to receiving the first nonempty text delta. Each request asked for eight greedy tokens with thinking disabled and no cross-request prefix reuse. Use `--no-prefix-cache` to repeat this comparison.
 
 The synthetic prompt starts with `Read these words.`, repeats ` blue` on the second line and ends with `Write a story about puppies.` on the third. The chat template and fixed text take 24 tokens. The code prompts ask the model to explain speculative decoding and include excerpts from this server’s [API source](src/api). Input counts include the chat template.
 
-#### Blood without SGLang loaded
+#### Earlier Blood builds without SGLang loaded
 
-The baseline is the release build immediately before the tiled attention, block DeltaNet, fused SwiGLU and predictor changes. Both builds use the same shared-memory GEMM planner.
+This earlier comparison measured the introduction of tiled attention, block DeltaNet, fused SwiGLU and the predictor prefill shortcut. Both builds used the same shared-memory GEMM planner.
 
-| Input tokens | Prompt | Before | Current | Less time waiting |
+| Input tokens | Prompt | Before | After | Less time waiting |
 | ---: | --- | ---: | ---: | ---: |
 | 256 | Repeated word | 85 ms | 71 ms | 16.6% |
 | 512 | Repeated word | 158 ms | 123 ms | 22.3% |
@@ -217,20 +217,22 @@ The two builds produced identical eight-token replies on both code prompts and a
 
 #### Blood and SGLang on the same GPU
 
-This separate run kept both servers resident and sent requests to one at a time, alternating the order. Blood used `/v1/responses`. SGLang 1.0.1+g9aa213f253d3 used `/generate` with the same rendered prompt, BF16, four slots, three NEXTN steps, top-k 1, four draft tokens and the radix cache disabled. The client checked reported token counts and zero SGLang cache hits on each request. GPU clocks differed between the two experiments. Compare engines within this run.
+This run kept both Blood builds and SGLang resident on one NVIDIA GB10. The client sent requests one at a time and rotated the engine order for each trial. Both Blood builds ran with `--context 8192 --no-prefix-cache --parallel 4 --mtp-steps 3`. The baseline is commit `ae35a8d`. The new build shares KV tiles between query heads and packs normalized activations directly for matrix multiplication.
 
-| Input tokens | Prompt | Blood | SGLang |
-| ---: | --- | ---: | ---: |
-| 256 | Repeated word | 62 ms | 98 ms |
-| 512 | Repeated word | 84 ms | 114 ms |
-| 1,024 | Repeated word | 161 ms | 174 ms |
-| 2,048 | Repeated word | 324 ms | 322 ms |
-| 4,096 | Repeated word | 660 ms | 655 ms |
-| 8,128 | Repeated word | 1,487 ms | 1,253 ms |
-| 4,032 | Source code | 697 ms | 634 ms |
-| 8,064 | Source code | 1,490 ms | 1,225 ms |
+Blood used `/v1/responses`. SGLang 1.0.1+g9aa213f253d3 used `/generate` with the same rendered prompt, BF16, an 8,192-token window, four slots, three NEXTN steps, top-k 1, four draft tokens and the radix cache disabled. The client checked the token counts and zero cache hits on every request. Times are medians of three warm trials after a warmup for each prompt. GPU clocks were free to vary. Compare builds within this run.
 
-Blood reached first text sooner through 1,024 tokens. The two engines were within 1% at 2,048 and 4,096 tokens on the repeated word. SGLang led on both code prompts and the longest repeated-word prompt. At GPU utilization above 95%, the median sampled SM clock was about 1.19 GHz in the standalone Blood run and 2.39 GHz during the paired requests. No clocks were locked.
+| Input tokens | Prompt | Blood before | Blood now | SGLang | Blood time saved |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 256 | Repeated word | 62 ms | 61 ms | 98 ms | 1.8% |
+| 512 | Repeated word | 85 ms | 80 ms | 113 ms | 5.7% |
+| 1,024 | Repeated word | 160 ms | 151 ms | 171 ms | 5.3% |
+| 2,048 | Repeated word | 322 ms | 302 ms | 320 ms | 6.0% |
+| 4,096 | Repeated word | 651 ms | 601 ms | 621 ms | 7.8% |
+| 8,128 | Repeated word | 1,455 ms | 1,252 ms | 1,180 ms | 13.9% |
+| 4,032 | Source code | 691 ms | 605 ms | 615 ms | 12.4% |
+| 8,064 | Source code | 1,486 ms | 1,243 ms | 1,170 ms | 16.4% |
+
+Blood reached first text sooner at all tested lengths through 4,096 tokens. At about 8K, Blood took 6.1% longer than SGLang on the repeated word and 6.2% longer on code. The Blood builds returned identical eight-token replies on every trial. A separate comparison of every FP32 hidden state from the two builds matched bit for bit at 129, 256, 513, 1,024, 1,025, 4,096 and 8,128 tokens.
 
 <details>
 <summary>Earlier decode, batching and GEMM measurements</summary>

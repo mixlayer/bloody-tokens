@@ -20,7 +20,10 @@ priv fn predict_hidden(net: Network, p: Predictor, mut cache: Cursor, pos: u64,
     let h = net.config.hidden
     let embed = norm_batch(embeddings(net, next), p.embed_norm, net.config.epsilon)
     let prior = norm_batch(hidden, p.hidden_norm, net.config.epsilon)
-    let pair = zeros(2 * hidden.len())
+    // Keep the original tiled FC projection for a short resumed suffix.
+    let rows = if cache.resume && pos%Backend.prefill_size() != 0 { std.num.max(next.len(), 16) }
+        else { next.len() }
+    let pair = zeros(2 * rows*h)
     for i in 0..next.len() {
         for k in 0..h {
             pair[i*2*h+k] = embed[i*h+k]
@@ -28,7 +31,9 @@ priv fn predict_hidden(net: Network, p: Predictor, mut cache: Cursor, pos: u64,
         }
     }
     let x = project(p.fc, pair)
+    x.truncate(hidden.len())
     Backend.run_stack(net.config, p.stack, net.files.view_linear(), [], mut cache, pos, mut x.view_of_mut(), false)
+    cache.resume = false
     x
 }
 

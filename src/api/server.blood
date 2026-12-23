@@ -21,7 +21,7 @@ priv fn problem(status: u16, message: str, param: str, code: str) -> http.Outcom
 }
 
 priv layer Api(handle: http.ServerHandle, args: Cli, cfg: Decoder, network: std.sync.Mutex<Network>, tok: Tokenizer): http.Exchange needs { Backend, std.sys.Clock } {
-    let active: std.sync.Mutex<Map<u64, Job>> = std.sync.Mutex.new(Map.new<u64, Job>())
+    let active: std.sync.Mutex<Requests> = std.sync.Mutex.new(Requests {})
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/health", 1)?
@@ -47,22 +47,18 @@ priv layer Api(handle: http.ServerHandle, args: Cli, cfg: Decoder, network: std.
         if Backend.failed() { return problem(503, "Inference device unavailable.", "", "server_error") }
         let key = meta.conn_id.raw()
         let ns = std.sys.Clock.wall().ns
-        let busy = std.sync.Mutex.with<Map<u64, Job>, bool>(active) { mut jobs => jobs.len() >= args.parallel.to_u64() }
+        let busy = std.sync.Mutex.with<Requests, bool>(active) { mut pool => pool.jobs.len() >= args.parallel.to_u64() }
         if busy { return problem(503, "All inference slots are busy.", "", "server_overloaded") }
         let ids = prompt_tokens(tok, cfg.arch, turns)
         if !fit_context(mut opts, ids.len(), args.context.to_u64()) {
             return problem(400, "Input and requested output exceed the context window.", "input", "context_length_exceeded")
         }
         let arrival = std.sys.Clock.now()
-        let added = std.sync.Mutex.with<Map<u64, Job>, bool>(active) { mut jobs =>
-            let slots = Vec.filled<bool>(args.parallel.to_u64(), false)
-            for job in jobs.values_view() { slots[job.cache.slot] = true }
-            let slot: u64 = 0
-            while slot < slots.len() && slots[slot] { slot += 1 }
-            if slot == slots.len() { return false }
-            let job = new_job(args, cfg, opts, ids.clone(), slot, ns)
+        let added = std.sync.Mutex.with<Requests, bool>(active) { mut pool =>
+            let job = new_job(args, cfg, opts, ids.clone(), ns)
+            if !acquire_slot(mut pool, mut job, args.parallel.to_u64()) { return false }
             if args.parallel > 1 && args.device == "gpu" { job.collect_until = arrival+2000000 }
-            jobs.insert(key, move job)
+            pool.jobs.insert(key, move job)
             true
         }
         if !added { return problem(503, "All inference slots are busy.", "", "server_overloaded") }
@@ -74,9 +70,9 @@ priv layer Api(handle: http.ServerHandle, args: Cli, cfg: Decoder, network: std.
 
     fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
         let key = flight.raw()
-        let step = std.sync.Mutex.with<Map<u64, Job>, http.PullStep>(active) { mut jobs =>
+        let step = std.sync.Mutex.with<Requests, http.PullStep>(active) { mut pool =>
             std.sync.Mutex.with<Network, http.PullStep>(network) { mut net =>
-                schedule(net, tok, mut jobs, key, std.sys.Clock.now(), mut out)
+                schedule(net, tok, mut pool, key, std.sys.Clock.now(), mut out)
             }
         }
         // Yield to socket writes, disconnects and new requests between inference steps.
@@ -85,8 +81,8 @@ priv layer Api(handle: http.ServerHandle, args: Cli, cfg: Decoder, network: std.
     }
 
     fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
-        std.sync.Mutex.with<Map<u64, Job>, ()>(active) { mut jobs =>
-            let _ = jobs.remove(meta.conn_id.raw())
+        std.sync.Mutex.with<Requests, ()>(active) { mut pool =>
+            let _ = pool.jobs.remove(meta.conn_id.raw())
         }
     }
 }

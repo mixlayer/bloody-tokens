@@ -1,0 +1,47 @@
+namespace bloody_tokens
+
+@derive(Copy)
+priv struct PrefixPlan {
+    end: u64 = 0,
+    // The initial narrow Vulkan pass uses different arithmetic from a
+    // tiled prefill. A hit is only valid within the same execution path.
+    narrow: bool = false,
+    // Only suffixes wholly inside the final tiled pass can share a dispatch.
+    group_from: u64 = 0,
+}
+
+// The chat template removes the generation marker when a reply becomes
+// history. Leave that tail for replay, including the predictor's lookahead.
+// This is only a placement heuristic. All reused IDs must match exactly.
+priv fn prefix_boundary(tokens: u64, stride: u64) -> u64 {
+    if tokens <= 8 { 0 } else { (tokens-8)/stride*stride }
+}
+
+// Host cursors advance KV by appending but mutate their delta layers in
+// place. Snapshot just those layers once, at a complete CPU batch boundary.
+// Vulkan keeps both types of state on device and has no host layers.
+priv fn snapshot_delta(mut state: Cursor) {
+    for layer in state.layers {
+        if layer.kv == 0 && !layer.state.is_empty() {
+            state.saved.push(Cache { history: layer.history.clone(), state: layer.state.clone() })
+        }
+    }
+}
+
+priv fn trim_cursor(mut state: Cursor, tokens: u64) -> bool {
+    state.resume = false
+    state.bank = 0
+    state.undo.clear()
+    for j in 0..state.layers.len() {
+        let i = state.layers.len()-1-j
+        let width = state.layers[i].kv
+        if width != 0 {
+            state.layers[i].history.truncate(tokens*width)
+            state.layers[i].state.truncate(tokens*width)
+        } else if !state.layers[i].state.is_empty() {
+            let .Ok(saved) = (try state.saved.pop()) else { return false }
+            state.layers[i] = move saved
+        }
+    }
+    true
+}

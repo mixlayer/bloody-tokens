@@ -4,6 +4,8 @@ priv struct Job {
     prompt: Vec<u64>,
     cache: Cursor,
     pos: u64 = 0,
+    prefix: PrefixPlan = PrefixPlan {},
+    predictor_filled: u64 = 0,
     token: u64 = 0,
     seed: u32,
     speculate: bool,
@@ -19,12 +21,16 @@ priv struct Job {
     done: bool = false,
 }
 
-priv fn new_job(args: Cli, cfg: Decoder, opts: Options, move ids: Vec<u64>, slot: u64, ns: i64) -> Job {
+priv fn new_job(args: Cli, cfg: Decoder, opts: Options, move ids: Vec<u64>, ns: i64) -> Job needs { Backend } {
     let gen = generation(opts, ids.len(), ns)
+    let prefix = if !args.no_prefix_cache && cfg.experts.count == 0 && cfg.lexical.layer == 0 && cfg.full.index.budget == 0 {
+        Backend.prefix_plan(ids.len())
+    } else { PrefixPlan {} }
     Job {
+        prefix,
         depth: if args.device == "gpu" { args.mtp_steps.to_u64() } else { 1 },
-        prompt: move ids, cache: Cursor { slot }, predictor: Cursor { slot }, generation: move gen,
-        speculate: cfg.predictor && opts.temperature == 0.0 && opts.max_output_tokens > 1,
+        prompt: move ids, cache: Cursor {}, generation: move gen,
+        speculate: cfg.predictor && opts.temperature == 0.0 && opts.max_output_tokens > 2,
         seed: (ns.to_u64() & 0xffffffff).to_u32(),
     }
 }
@@ -58,6 +64,7 @@ priv fn progress(net: Network, tok: Tokenizer, mut job: Job, mut out: std.bytes.
         for i in start+1..job.pos { next.push(job.prompt[i]) }
         next.push(job.token)
         job.drafts = draft_tokens(net, mut job.predictor, start, job.prefill_hidden, next, job.drafted)
+        job.predictor_filled = job.pos
         job.prefill_hidden = []
         if Backend.failed() { finish(mut job.generation, true, mut out); return .Done }
     }
@@ -67,11 +74,19 @@ priv fn progress(net: Network, tok: Tokenizer, mut job: Job, mut out: std.bytes.
     let n: u64 = if verify { job.drafted+1 } else { 1 }
     if prefill {
         let remaining = job.prompt.len() - pos
-        n = std.num.min(remaining, Backend.prefill_size())
+        let limit = Backend.prefill_size()
+        // Keep subsequent chunk boundaries identical to a cold prefill.
+        n = std.num.min(remaining, limit-pos%limit)
+        job.cache.capture = capture_rows(job, n)
     }
     let decode = [job.token, job.drafts[0], job.drafts[1], job.drafts[2]]
     let tokens = if prefill { job.prompt.view_of()[pos..pos+n] } else { decode[0..n] }
     let hidden = forward(net, mut job.cache, pos, tokens, verify)
+    if job.cache.capture > 0 {
+        job.generation.cache.cache_write_tokens = job.prefix.end-job.generation.cache.cached_tokens
+        job.cache.capture = 0
+    }
+    job.cache.resume = false
     job.pos += n
     if job.pos < job.prompt.len() {
         if job.speculate && net.predictor is .Some(p) {
@@ -79,6 +94,7 @@ priv fn progress(net: Network, tok: Tokenizer, mut job: Job, mut out: std.bytes.
             if !Backend.prime_predictor(net.config, net.embed, p, job.predictor.slot, pos, hidden, next) {
                 let _ = predict_hidden(net, p, mut job.predictor, pos, hidden, next)
             }
+            job.predictor_filled = job.pos
         }
         if Backend.failed() { finish(mut job.generation, true, mut out); return .Done }
         return .Wait

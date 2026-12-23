@@ -61,6 +61,7 @@ priv struct Response {
 
 priv struct Generation {
     input: u64,
+    cache: InputDetails = InputDetails {},
     count: u64 = 0,
     format: OutputFormat,
     sequence: u64 = 0,
@@ -130,8 +131,12 @@ priv fn finish(mut g: Generation, failed: bool, mut out: std.bytes.Bytes) {
     g.response.status = status.clone()
     if g.format == .Text { return }
     if status == "incomplete" { g.response.incomplete_details = .Some(Incomplete {}) }
-    if failed { g.response.error = .Some(Failure {}) }
-    g.response.usage = .Some(Usage { input_tokens: g.input, output_tokens: g.count, total_tokens: g.input + g.count })
+    if failed {
+        g.response.error = .Some(Failure {})
+        g.cache.cache_write_tokens = 0
+    }
+    g.response.usage = .Some(Usage { input_tokens: g.input, input_tokens_details: g.cache,
+        output_tokens: g.count, total_tokens: g.input + g.count })
     g.item.status = if failed { "incomplete" } else { status.clone() }
     g.item.content.push(Part { text: g.text.clone() })
     if g.format == .Events {

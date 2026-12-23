@@ -16,6 +16,8 @@ priv struct Device {
     shuffle: bool = true,
     flash: bool = false,
     block_delta: bool = false,
+    reuse: bool = true,
+    prefix_base: u64 = 0,
     fused_swiglu: bool = false,
     compact: bool = true,
     grouped: bool = false,
@@ -256,6 +258,14 @@ priv fn open_gpu(mut g: Device, cfg: Decoder, context: u64, slots: u64) needs { 
         g.flash = false
         g.block_delta = false
     }
+    g.reuse = g.reuse && g.flash
+    if g.reuse && g.block_delta && cfg.delta.taps <= 16 {
+        let layout = delta_layout(cfg.hidden, cfg.delta)
+        let count = if g.grouped { slots } else { 1 }
+        let base = layout.history + (layout.size-layout.history)*count
+        if (base+prefix_words(cfg.delta)*count)*4 <= g.max_range { g.prefix_base = base }
+    }
+    if cfg.layers.contains(.Delta) && g.prefix_base == 0 { g.reuse = false }
     configure_kernels(mut g, cfg)?
 }
 

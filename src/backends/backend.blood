@@ -5,6 +5,8 @@ priv enum MatrixRole { Embedding, Shared, Head, Linear, Mix, Control }
 
 priv struct Commands {
     verify: u64 = 0,
+    suffix32: u64 = 0,
+    suffix64: u64 = 0,
     by_batch: Vec<u64> = [],
 }
 
@@ -49,8 +51,9 @@ priv struct Sampling {
 // independent cursor, including the speculative checkpoint for its slot.
 priv service Backend {
     fn group_size() -> u64;
-    fn group_width(tokens: u64) -> u64;
+    fn group_width(tokens: u64, resume: bool) -> u64;
     fn prefill_size() -> u64;
+    fn prefix_plan(tokens: u64) -> PrefixPlan;
     fn failed() -> bool;
     fn close();
     fn prepare(mut m: Matrix) fails { ModelError };

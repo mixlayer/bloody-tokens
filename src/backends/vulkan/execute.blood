@@ -66,13 +66,15 @@ priv layer Nvidia(move gpu: Device): Backend needs { Vk, std.Unsafe } {
     fn run_stack(cfg: Decoder, stack: Stack, _files: [std.ReadMap], features: [f32], mut state: Cursor, pos: u64, mut x: [f32], verify: bool) {
         let n = x.len()/cfg.hidden
         let group = state.group.clone()
-        if group.is_empty() { group.push(Sequence { slot: state.slot, bank: state.bank, pos, count: n }) }
+        if group.is_empty() {
+            group.push(Sequence { slot: state.slot, bank: state.bank, pos, count: n, capture: state.capture })
+        }
         let size = group.len()
         let width = n/size
-        let plan = if size == 4 { 2 } else if size == 2 { 1 } else { 0 }
+        let program_index = if size == 4 { 2 } else if size == 2 { 1 } else { 0 }
         let output = std.sync.Mutex.with<Device, Vec<f32>>(lock) { mut g =>
             let y = zeros(x.len())
-            if g.failed || n == 0 || n > prefill_limit(g) || n%size != 0 || size != GPU_BATCHES[plan] || (size > 1 && !g.grouped) {
+            if g.failed || n == 0 || n > prefill_limit(g) || n%size != 0 || size != GPU_BATCHES[program_index] || (size > 1 && !g.grouped) {
                 g.failed = true
                 return y
             }
@@ -80,8 +82,16 @@ priv layer Nvidia(move gpu: Device): Backend needs { Vk, std.Unsafe } {
             params.write_at(0, g.context.to_u32())
             // Stride over the dispatched rows, including padding. Otherwise
             // extra rows in a solo prompt could select stale batch metadata.
+            // A short suffix of a wide prefill must still run its original
+            // block recurrence and flash attention, with only live rows scored.
+            let wide = state.resume && (size > 1 || pos%GPU_BATCH+width > 64)
             let stride = GPU_BATCHES[batch_index(width)]
+            if state.resume && pos%GPU_BATCH != 0 {
+                stride = std.num.max(stride, if wide { 32 } else { 16 })
+            }
             params.write_at(1, stride.to_u32())
+            params.write_at(PREFIX_BASE, g.prefix_base.to_u32())
+            params.write_at(RESTORE, if state.resume { 1 } else { 0 })
             if cfg.experts.count > 0 {
                 params.write_at(2, (stride*size).to_u32())
                 // Lexical history always uses one binding across slots.
@@ -89,22 +99,28 @@ priv layer Nvidia(move gpu: Device): Backend needs { Vk, std.Unsafe } {
             }
             for i in 0..size {
                 let seq = group[i]
-                if seq.pos + seq.count > g.context || seq.count > width || seq.slot >= g.slots {
+                if seq.pos + seq.count > g.context || seq.count > width || seq.slot >= g.slots ||
+                    seq.capture > seq.count || seq.capture%16 != 0 || (!g.reuse && (seq.capture > 0 || state.resume)) {
                     g.failed = true
                     return y
                 }
                 let base = SEQUENCES+i*4
+                params.write_at(CAPTURES+i, seq.capture.to_u32())
                 params.write_at(base, seq.pos.to_u32())
                 params.write_at(base+1, seq.bank.to_u32())
                 params.write_at(base+2, if g.grouped { seq.slot.to_u32() } else { 0 })
                 params.write_at(base+3, seq.count.to_u32())
             }
-            let index = if g.grouped { plan } else { group[0].slot }
+            let index = if g.grouped { program_index } else { group[0].slot }
             if !features.is_empty() {
                 upload_vector(Allocation { ptr: g.params.ptr+4*lexical_base(cfg) }, features)
             }
             upload_vector(g.output, x)
-            let cmd = if verify && width == 4 { stack.programs[index].verify } else { command_for(stack.programs[index], width) }
+            let plan = stack.programs.view_of()[index]
+            let cmd = if verify && width == 4 { plan.verify }
+                else if wide && stride == 32 { plan.suffix32 }
+                else if wide && stride == 64 { plan.suffix64 }
+                else { command_for(plan, stride) }
             if cmd == 0 || !submit(g, cmd) { g.failed = true; return y }
             let result = if stack.mixer.is_some() { g.input } else { g.output }
             let _ = Vk.download(mut y.view_of_mut(), result.ptr, x.len()*4)
@@ -142,13 +158,21 @@ priv layer Nvidia(move gpu: Device): Backend needs { Vk, std.Unsafe } {
         }
     }
 
-    fn group_width(tokens: u64) -> u64 { GPU_BATCHES[batch_index(tokens)] }
+    fn group_width(tokens: u64, resume: bool) -> u64 {
+        GPU_BATCHES[batch_index(if resume { std.num.max(CONV_ROWS, tokens) } else { tokens })]
+    }
 
     fn group_size() -> u64 {
         std.sync.Mutex.with<Device, u64>(lock) { mut g => if g.grouped { 4 } else { 1 } }
     }
 
     fn prefill_size() -> u64 { std.sync.Mutex.with<Device, u64>(lock) { mut g => prefill_limit(g) } }
+    fn prefix_plan(tokens: u64) -> PrefixPlan {
+        std.sync.Mutex.with<Device, PrefixPlan>(lock) { mut g =>
+            if g.reuse { gpu_prefix_plan(tokens) }
+            else { PrefixPlan {} }
+        }
+    }
     fn failed() -> bool { std.sync.Mutex.with<Device, bool>(lock) { mut g => g.failed } }
 
     fn close() {

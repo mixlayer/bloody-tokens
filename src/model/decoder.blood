@@ -57,6 +57,7 @@ priv struct Cache {
 priv struct Sequence {
     previous: TokenContext = TokenContext {},
     slot: u64 = 0, bank: u64 = 0, pos: u64 = 0, count: u64 = 0,
+    capture: u64 = 0,
 }
 
 priv struct Cursor {
@@ -66,8 +67,13 @@ priv struct Cursor {
     // The CPU grows KV vectors on demand. GPU storage is reserved per slot.
     layers: Vec<Cache> = [],
     undo: Vec<Cache> = [],
+    saved: Vec<Cache> = [],
     slot: u64 = 0,
     bank: u64 = 0,
+    // On prefill only, save the state after this many rows in the
+    // current pass or resume from the slot's saved state.
+    capture: u64 = 0,
+    resume: bool = false,
 }
 
 priv fn rollback(mut cursor: Cursor) {

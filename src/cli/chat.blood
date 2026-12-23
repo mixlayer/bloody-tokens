@@ -2,7 +2,12 @@ namespace bloody_tokens
 
 priv const CHAT_HELP: str = "Send a message with Enter. Use /paste for multiple lines, /clear to start over, or /quit to exit."
 
-priv fn read_message(mut input: std.io.StdinLineReader, mut turns: Vec<Turn>, interactive: bool) -> Option<str>
+priv struct Conversation {
+    turns: Vec<Turn> = [],
+    pool: Requests = Requests {},
+}
+
+priv fn read_message(mut input: std.io.StdinLineReader, mut history: Conversation, interactive: bool) -> Option<str>
     needs { std.sys.Stdio } fails { std.sys.IoError, std.io.TooLong, std.Malformed } {
     loop {
         if interactive { std.sys.Stdio.write_err_bytes("You › ")? }
@@ -18,7 +23,7 @@ priv fn read_message(mut input: std.io.StdinLineReader, mut turns: Vec<Turn>, in
             continue
         }
         if cmd == "/clear" || cmd == "/reset" {
-            turns.clear()
+            history = Conversation {}
             if interactive { std.sys.Stdio.eprintln("Conversation cleared.") }
             continue
         }
@@ -77,18 +82,19 @@ priv fn chat(args: Cli, net: Network, tok: Tokenizer)
         (std.sys.Env.var("TERM") ?? "") != "dumb" && (std.sys.Env.var("CLICOLOR") ?? "") != "0"
     if interactive { std.sys.Stdio.eprintln(CHAT_HELP) }
     let input = std.io.StdinLineReader.new(std.io.Options {})
-    let turns: Vec<Turn> = []
+    let history = Conversation {}
     let out = std.bytes.Bytes.new()
-    while read_message(mut input, mut turns, interactive)? is .Some(message) {
-        turns.push(Turn { role: "user", content: move message })
-        let ids = prompt_tokens(tok, net.config.arch, turns)
+    while read_message(mut input, mut history, interactive)? is .Some(message) {
+        history.turns.push(Turn { role: "user", content: move message })
+        let ids = prompt_tokens(tok, net.config.arch, history.turns)
         let opts = Options { format: .Text }
         if !fit_context(mut opts, ids.len(), args.context.to_u64()) {
-            turns.truncate(turns.len()-1)
+            history.turns.truncate(history.turns.len()-1)
             std.sys.Stdio.eprintln("No room for a reply in the ${args.context}-token context. Shorten your message or use /clear.")
             continue
         }
-        let job = new_job(args, net.config, opts, move ids, 0, std.sys.Clock.wall().ns)
+        let job = new_job(args, net.config, opts, move ids, std.sys.Clock.wall().ns)
+        let _ = acquire_slot(mut history.pool, mut job, 1)
         if interactive { std.sys.Stdio.write_err_bytes("Assistant › ")? }
         let started = std.sys.Clock.now()
         let first = started
@@ -109,6 +115,7 @@ priv fn chat(args: Cli, net: Network, tok: Tokenizer)
         let stats = turn_stats(job.generation.count, started, first, finished)
         std.sys.Stdio.eprintln(turn_footer(stats, footer_terminal, dim))
         if interactive && footer_terminal { std.sys.Stdio.eprintln("") }
-        turns.push(Turn { role: "assistant", content: move job.generation.text })
+        history.turns.push(Turn { role: "assistant", content: job.generation.text.clone() })
+        release_slot(mut history.pool, move job)
     }
 }

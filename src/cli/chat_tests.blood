@@ -20,12 +20,13 @@ test "chat commands stay out of history, clear resets it and quit stops reading"
     provide { std.sys.Stdio.Capture } {
         std.sys.Stdio.Capture.feed_text("\n/help\nhello\n/clear\nnext\n/quit\nignored\n")
         let input = std.io.StdinLineReader.new(std.io.Options {})
-        let turns: Vec<Turn> = [Turn { role: "user", content: "earlier" }]
-        assert read_message(mut input, mut turns, true)? == .Some("hello")
-        assert turns.len() == 1
-        assert read_message(mut input, mut turns, true)? == .Some("next")
-        assert turns.is_empty()
-        assert read_message(mut input, mut turns, true)?.is_none()
+        let history = Conversation { turns: [Turn { role: "user", content: "earlier" }] }
+        seed_prefix(mut history.pool, 0, 96, 42, false)
+        assert read_message(mut input, mut history, true)? == .Some("hello")
+        assert history.turns.len() == 1 && history.pool.idle.len() == 1
+        assert read_message(mut input, mut history, true)? == .Some("next")
+        assert history.turns.is_empty() && history.pool.idle.is_empty()
+        assert read_message(mut input, mut history, true)?.is_none()
         assert std.sys.Stdio.Capture.stdout_text()? == ""
         assert std.sys.Stdio.Capture.stderr_text()?.contains(CHAT_HELP)
     }
@@ -35,10 +36,10 @@ test "piped chat preserves pasted lines, command literals and the last line at E
     provide { std.sys.Stdio.Capture } {
         std.sys.Stdio.Capture.feed_text("/paste\r\nline one\r\n\n/clear\n  世界\n/send\nlast")
         let input = std.io.StdinLineReader.new(std.io.Options {})
-        let turns: Vec<Turn> = []
-        assert read_message(mut input, mut turns, false)? == .Some("line one\n\n/clear\n  世界")
-        assert read_message(mut input, mut turns, false)? == .Some("last")
-        assert read_message(mut input, mut turns, false)?.is_none()
+        let history = Conversation {}
+        assert read_message(mut input, mut history, false)? == .Some("line one\n\n/clear\n  世界")
+        assert read_message(mut input, mut history, false)? == .Some("last")
+        assert read_message(mut input, mut history, false)?.is_none()
         assert std.sys.Stdio.Capture.stderr_text()? == ""
     }
 }

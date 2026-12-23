@@ -122,6 +122,16 @@ priv fn check_loaded(net: Network, tok: Tokenizer, cfg: Decoder, prompt: Vec<u64
         n *= 2
     }
     if Backend.group_size() > 1 { check_gpu_sequences(net, tok, prompt, ref) }
+    if Backend.prefill_size() == 4 && cfg.experts.count == 0 {
+        let cursor = Cursor { capture: 4 }
+        let _ = forward(net, mut cursor, 0, prompt.view_of()[0..4], false)
+        cursor.capture = 0
+        let expected = forward(net, mut cursor, 4, prompt.view_of()[4..8], false)
+        let _ = forward(net, mut cursor, 8, prompt.view_of()[8..10], true)
+        assert trim_cursor(mut cursor, 4)
+        let actual = forward(net, mut cursor, 4, prompt.view_of()[4..8], false)
+        assert_identical(actual, expected)
+    }
     let opts = Options { max_output_tokens: 10 }
     let job = Job { prompt: prompt.clone(), cache: Cursor {}, seed: 0, speculate: cfg.predictor,
         generation: generation(opts, prompt.len(), 0) }
@@ -148,21 +158,55 @@ priv fn check_predictor_cache(net: Network, p: Predictor, hidden: [f32], prompt:
     assert dot(expected, actual) > 0.9999 * (dot(expected, expected)*dot(actual, actual)).sqrt()
 }
 
+priv fn assert_identical(actual: [f32], expected: [f32]) {
+    assert actual.len() == expected.len()
+    for i in 0..actual.len() { assert actual[i].to_bits() == expected[i].to_bits() }
+}
+
+// Check both the resumed suffix and a subsequent decode against fresh
+// inference. Advance all verification banks between visits to this slot.
+priv fn check_prefix_replay(net: Network, ids: [u64], cut: u64, later: u64) needs { Backend } {
+    let h = net.config.hidden
+    let cursor = Cursor { slot: 2, capture: cut }
+    let expected = forward(net, mut cursor, 0, ids, false)
+    cursor.capture = 0
+    let next = forward(net, mut cursor, ids.len(), [ids[0]], false)
+    if net.config.predictor { let _ = forward(net, mut cursor, ids.len()+1, ids[0..4], true) }
+    cursor.resume = true
+    cursor.capture = later-cut
+    let suffix = forward(net, mut cursor, cut, ids[cut..ids.len()], false)
+    assert_identical(suffix, expected.view_of()[cut*h..expected.len()])
+    cursor.capture = 0
+    let tail = forward(net, mut cursor, later, ids[later..ids.len()], false)
+    assert_identical(tail, expected.view_of()[later*h..expected.len()])
+    cursor.resume = false
+    let actual = forward(net, mut cursor, ids.len(), [ids[0]], false)
+    assert_identical(actual, next)
+    assert !Backend.failed()
+}
+
 // Compare every output across different GEMM tile shapes. The solo pass
 // uses 576 rows. Both split passes use 384, with the second resuming in
 // a ragged batch. The next step also checks persistent state.
 priv fn check_chunked_prefill(net: Network, prompt: [u64]) needs { Backend } {
     let ids: Vec<u64> = []
     for i in 0..513 { ids.push(prompt[i%prompt.len()]) }
-    let solo = Cursor {}
+    if Backend.prefix_plan(513).end > 0 {
+        check_prefix_replay(net, ids, 480, 496)
+        check_prefix_replay(net, ids.view_of()[0..64], 32, 48)
+        check_prefix_replay(net, ids.view_of()[0..32], 16, 16)
+    }
+    let cut = if Backend.prefix_plan(513).end > 0 { 480u64 } else { 0u64 }
+    let solo = Cursor { capture: cut }
     let expected = forward(net, mut solo, 0, ids, false)
+    solo.capture = 0
     let next = forward(net, mut solo, 513, [prompt[0]], false)
     let split = Cursor { slot: 1, bank: 2 }
     let first = forward(net, mut split, 0, ids.view_of()[0..352], false)
-    let width = Backend.group_width(161)
+    let width = Backend.group_width(161, false)
     let group = Cursor { group: [
         Sequence { slot: 2, count: 3 },
-        Sequence { slot: 1, bank: 2, pos: 352, count: 161 },
+        Sequence { slot: 1, bank: 2, pos: 352, count: 161, capture: if cut > 0 { cut-352 } else { 0 } },
     ] }
     let packed = Vec.filled<u64>(2*width, prompt[1])
     for i in 0..3 { packed[i] = ids[i] }
@@ -176,6 +220,23 @@ priv fn check_chunked_prefill(net: Network, prompt: [u64]) needs { Backend } {
     for i in 0..3*h { assert batch[i] == expected[i] }
     for i in 0..161*h { assert batch[width*h+i] == expected[352*h+i] }
     for i in 0..h { assert resumed[i] == next[i] }
+
+    if cut > 0 {
+        // Resume one grouped checkpoint and one solo checkpoint together.
+        // Overwrite only the first slot's snapshot, then revisit it alone.
+        let warm = Cursor { resume: true, group: [
+            Sequence { slot: 1, pos: cut, count: 33, capture: 16 },
+            Sequence { slot: 0, pos: cut, count: 17 },
+        ] }
+        let suffix = Vec.filled<u64>(128, 0)
+        for i in 0..33 { suffix[i] = ids[cut+i]; suffix[64+i] = ids[cut+i] }
+        let y = forward(net, mut warm, 0, suffix, false)
+        assert_identical(y.view_of()[0..33*h], expected.view_of()[cut*h..513*h])
+        assert_identical(y.view_of()[64*h..81*h], expected.view_of()[cut*h..497*h])
+        let again = Cursor { slot: 1, resume: true }
+        let tail = forward(net, mut again, 496, ids.view_of()[496..513], false)
+        assert_identical(tail, expected.view_of()[496*h..513*h])
+    }
 
     // Compare against the FP32 attention and sequential recurrence on
     // 64-row chunks, including a final one-row chunk and its successor.
@@ -226,27 +287,27 @@ priv fn check_gpu_sequences(net: Network, tok: Tokenizer, prompt: [u64], ref: Re
     }
     // Exercise the scheduler with four live slots, then three and two,
     // including non-streaming clients with pending terminal responses.
-    let jobs = Map.new<u64, Job>()
+    let pool = Requests {}
     for i in 0..4 {
         let ids: Vec<u64> = []
         for id in prompt { ids.push(id) }
         let opts = Options { max_output_tokens: 1+i }
-        jobs.insert(i, Job { cache: Cursor { slot: i }, predictor: Cursor { slot: i }, prompt: move ids,
+        pool.jobs.insert(i, Job { cache: Cursor { slot: i }, predictor: Cursor { slot: i }, prompt: move ids,
             seed: 0, speculate: net.config.predictor, generation: generation(opts, prompt.len(), 0) })
     }
     let completed: u64 = 0
     for _ in 0..6 {
-        let keys = jobs.keys()
+        let keys = pool.jobs.keys()
         for i in keys {
             let out = std.bytes.Bytes.new()
-            let step = schedule(net, tok, mut jobs, i, 0, mut out)
+            let step = schedule(net, tok, mut pool, i, 0, mut out)
             if step == .Done {
                 assert !out.is_empty()
                 completed += 1
             } else { assert step == .Wait && out.is_empty() }
         }
     }
-    assert completed == 4 && jobs.is_empty() && !Backend.failed()
+    assert completed == 4 && pool.jobs.is_empty() && !Backend.failed()
 }
 
 test "official checkpoint inference" {

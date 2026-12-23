@@ -37,3 +37,16 @@ test "GEMM tiles exactly cover the packed prompt and projection" {
     assert gemm_tile(12352, 1024) == GemmTile { tokens: 128, outputs: 64 }
     assert gemm_tile(18432, 576) == GemmTile { tokens: 64, outputs: 128 }
 }
+
+test "prompt reuse keeps a live tail and preserves the cold prefill path" {
+    assert prefix_boundary(7, 4) == 0 && prefix_boundary(26, 4) == 16
+    assert gpu_prefix_plan(23).end == 0 && gpu_prefix_plan(24).end == 16
+    assert gpu_prefix_plan(64).narrow && !gpu_prefix_plan(65).narrow
+    assert gpu_prefix_plan(1024).end == 1008 && gpu_prefix_plan(1031).end == 1008
+    assert gpu_prefix_plan(1032).end == 1024 && gpu_prefix_plan(1088).end == 1024
+    assert gpu_prefix_plan(1089).end == 1072
+    for n in 24..4097 {
+        let cut = gpu_prefix_plan(n).end
+        assert cut%16 == 0 && cut+8 <= n && n-cut <= 64
+    }
+}

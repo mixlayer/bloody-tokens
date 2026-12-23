@@ -31,7 +31,7 @@ Run `./bloody-tokens` to chat on the GPU. It loads the model locally and opens n
 | `/help` | Show the chat commands |
 | `/quit`, `/exit` or Ctrl+D | Quit |
 
-Each turn includes the conversation history in the prompt. The reply limit is 512 tokens or the remaining context, whichever is smaller. If a message leaves no room for a reply, chat keeps the previous history and asks you to shorten it or clear the conversation.
+Each turn includes the conversation history in the prompt. Chat automatically [reuses matching prompt tokens](#prompt-reuse) across turns. `/clear` and `/reset` discard both the history and its checkpoint. The reply limit is 512 tokens or the remaining context, whichever is smaller. If a message leaves no room for a reply, chat keeps the previous history and asks you to shorten it or clear the conversation.
 
 After each reply, the dim footer shows output count and decode speed, for example `└ 128 tok / 59.5 tok/s`. The rate excludes the first token and prompt processing. For a one-token reply it uses the full turn time. Set `NO_COLOR=1` to disable dimming. Redirected standard error gets plain `128 tok / 59.5 tok/s` lines.
 
@@ -99,6 +99,16 @@ The default is greedy decoding with thinking disabled. Positive `temperature` en
 
 Images, audio, tools, structured output, reasoning mode, background requests and stored responses are outside this API subset. The HTTP request body limit is 1 MiB.
 
+## Prompt reuse
+
+Dense Qwen3 and Qwen3.5 models reuse prompt state by default on CPU and on NVIDIA GPUs with tiled attention and the required DeltaNet kernels. Keep sending the full message history. Blood tokenizes it with the model's chat template and checks every ID in the saved prefix. The model only processes the remaining tail and new input on a hit. The context limit still applies to the whole conversation.
+
+Each slot holds one rolling checkpoint in memory. The HTTP server selects the longest matching idle prefix, then prefers an empty slot or evicts the least recently used idle entry. All clients of the same process share this cache. Use `--no-prefix-cache` to disable reuse in chat or the server. Nothing is written to disk.
+
+JSON replies and the final streaming event include `usage.input_tokens_details.cached_tokens` for the number of input tokens skipped and `cache_write_tokens` for the number newly retained. Both are included in `usage.input_tokens`. A hit normally leaves a few tokens to replay because the chat template changes when a reply becomes history. Blood also reprocesses the previous answer. This keeps generated and speculative tokens out of the saved prefix.
+
+The [prefix matcher](src/api/prefix.blood) checks the predictor's extra input token when using MTP. An incompatible predictor, a change between short and tiled GPU prefill, or an edit inside the saved prefix can cause a miss. Indexed attention, lexical state, mixture-of-experts models and the subgroup-only Vulkan path currently run a full prefill.
+
 ## Execution and configuration
 
 - `--device gpu` selects an NVIDIA Vulkan 1.1 device with 32-lane arithmetic subgroups and sufficient storage buffer range for each matrix and cache. The 4B vocabulary head needs 1,271,398,400 bytes. The tiled kernels require matrix input widths divisible by 256, head dimensions divisible by 32 and rotary widths divisible by 64. Unsupported shapes fail at startup.
@@ -124,7 +134,9 @@ For dense models, Blood [checks the GPU’s matrix layout](src/backends/vulkan/s
 
 With multiple slots, the GPU scheduler allows up to 2 ms for simultaneous requests to arrive. It batches up to four compatible requests, keeps their caches and sampling parameters separate, and skips clients waiting for a socket write. Greedy and sampled requests form separate groups. If a combined cache exceeds the device storage buffer range, the scheduler interleaves individual requests.
 
-Each GPU slot reserves its own key/value cache and four banks of DeltaNet state. If the main decoder rejects a draft, it resumes from the last accepted state and overwrites the rejected cache entries. For 4B with the predictor enabled, allow about 201 MiB of recurrent storage plus 72 KiB per configured context token per slot. At 8,192 tokens that is about 777 MiB per slot, in addition to weights and shared workspace. The CPU grows its key/value cache on demand.
+Each GPU slot reserves its own FP32 key/value cache and four banks of DeltaNet state for draft verification. A rejected draft rolls back to the last accepted state. Prompt reuse keeps the existing keys and values in place and saves one separate FP32 checkpoint of the recurrent state and convolution history. The CPU grows its key/value vectors on demand and truncates them to the matching checkpoint.
+
+For Qwen3.5-4B with MTP, allow 72 KiB per configured context token, 201 MiB for verification and 50.25 MiB for the prompt checkpoint per GPU slot. At 8,192 tokens this is about 827 MiB per slot, or 777 MiB with `--no-prefix-cache`, in addition to weights and shared workspace. Matching uses four bytes per saved token ID on the host.
 
 If other Vulkan drivers print discovery errors, select the NVIDIA driver explicitly. On the tested GB10 the command is
 
@@ -155,9 +167,27 @@ VK_DRIVER_FILES=/usr/share/vulkan/icd.d/nvidia_icd.json ./bloody-tokens --device
 
 ## Measured on an NVIDIA GB10
 
+### Follow-up turns
+
+The release build served the official Qwen3.5-4B BF16 checkpoint with `--serve 0 --device gpu --context 8192 --parallel 1 --mtp-steps 3`. Each comparison toggled only `--no-prefix-cache`. The client sent three-turn conversations, appending each actual answer before asking the next question. Each turn requested up to eight greedy tokens over streaming HTTP.
+
+Times are medians of the second and third turns across three conversations after warmup, six samples per row per mode. First text is the first nonempty text delta. Total time ends at the terminal response event. All 45 measured replies, including first turns, matched byte for byte between modes.
+
+| First input | First text, reuse off | First text, reuse on | Speedup | Total, reuse off | Total, reuse on |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 128 tokens | 64 ms | 48 ms | 1.3× | 207 ms | 189 ms |
+| 1,024 tokens | 292 ms | 78 ms | 3.7× | 438 ms | 223 ms |
+| 4,096 tokens | 1,076 ms | 121 ms | 8.9× | 1,230 ms | 282 ms |
+| 4,997 tokens of source and instructions | 1,255 ms | 69 ms | 18.3× | 1,453 ms | 250 ms |
+| 7,936 tokens | 2,112 ms | 80 ms | 26.4× | 2,300 ms | 248 ms |
+
+The repeated-word prompt described below was followed by “Continue the story with one more sentence.” and “What is the main topic of this story? Answer briefly.” The source prompt included the generation, batching and HTTP server code. Follow-ups asked about draft selection and socket writes. The 4,096-token case crossed a 1,024-token boundary, so the second turn had two passes to preserve the original arithmetic. The 7,936-token case reused 7,920 and 7,952 tokens and needed one pass per follow-up. Its initial cold prompt took 2,060 ms with reuse off and 2,066 ms with it on.
+
+For a storage comparison, the first 1,024 tokens of a documentation prompt occupied 72 MiB of FP32 keys and values across the eight attention layers and the predictor. Lossless Zstandard level 1 produced 67.0 MiB. Separating the exponent bytes first produced 60.8 MiB. These were offline round-trip tests. Reusing the live buffers costs no additional KV storage or decompression. [SealKV](https://arxiv.org/abs/2612.02036) uses low-bit quantization and measures model quality, so it cannot guarantee bit-exact recovery.
+
 ### Time to first text
 
-These measurements use the official Qwen3.5-4B BF16 checkpoint, an 8,192-token context and a single streaming client over loopback. Blood ran with `--serve 0 --device gpu --context 8192 --parallel 4 --mtp-steps 3`. Each entry is the median of three warm requests, timed from sending the request to receiving the first nonempty text delta. Each request asked for eight greedy tokens with thinking disabled and no cross-request prefix reuse.
+These earlier measurements use the official Qwen3.5-4B BF16 checkpoint, an 8,192-token context and a single streaming client over loopback. Blood ran with `--serve 0 --device gpu --context 8192 --parallel 4 --mtp-steps 3`. Each entry is the median of three warm requests, timed from sending the request to receiving the first nonempty text delta. Each request asked for eight greedy tokens with thinking disabled and no cross-request prefix reuse. Use `--no-prefix-cache` to repeat this comparison.
 
 The synthetic prompt starts with `Read these words.`, repeats ` blue` on the second line and ends with `Write a story about puppies.` on the third. The chat template and fixed text take 24 tokens. The code prompts ask the model to explain speculative decoding and include excerpts from this server’s [API source](src/api). Input counts include the chat template.
 
@@ -265,6 +295,8 @@ QWEN_TEST_MODEL=Qwen3.5-4B QWEN_TEST_DEVICE=gpu BLOOD_NO_VERDICT_CACHE=1 \
 ```
 
 Set `QWEN_TEST_MODEL` to the directory name under `models/` and `QWEN_TEST_DEVICE` to `cpu` or `gpu`. The test compares multilingual token IDs, next-token predictions and the final logit against float32 Transformers, then checks generation, seeded top-p sampling, ties and forced draft rejection. GPU tests also check causal masking across prompt widths, independent sampling, rollback after partial acceptance and slot reuse.
+
+Prefix replay tests compare FP32 hidden states bit for bit with a fresh pass. They cover CPU state restoration, short and tiled GPU prompts, speculative writes after capture, simultaneous slots, a second checkpoint during replay and the following decode step.
 
 On dense models with tiled prefill, every hidden state in a 513-token prompt and the following decode step must match exactly when split across solo and batched execution. The test also checks cosine similarity above 0.995 for each 64-token section against FP32 attention and sequential recurrence, including the final partial section and the next decode step. Where available, it compares the predictor cache shortcut with a full pass. Run `QWEN_TEST_FALLBACK=1 make smoke` to exercise subgroup kernels without cooperative matrices or shuffles.
 

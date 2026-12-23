@@ -3,36 +3,38 @@ namespace bloody_tokens
 // Each live connection can have at most one undelivered step. Do not
 // advance it again until the HTTP layer has consumed its previous output.
 priv fn batchable(j: Job, limit: u64, prefill: bool, speculate: bool, sampled: bool) -> bool {
-    !j.ready && j.prefill_hidden.is_empty() &&
-        (j.generation.response.temperature > 0.0) == sampled && j.speculate == speculate &&
-        (if prefill { j.pos < j.prompt.len() && j.prompt.len()-j.pos <= limit }
-         else { j.pos >= j.prompt.len() })
+    if j.ready || !j.prefill_hidden.is_empty() || j.speculate != speculate ||
+        (j.generation.response.temperature > 0.0) != sampled { return false }
+    if !prefill { return j.pos >= j.prompt.len() }
+    if j.pos >= j.prompt.len() || j.prompt.len()-j.pos > limit { return false }
+    j.generation.cache.cached_tokens == 0 || (j.cache.resume && j.pos >= j.prefix.group_from)
 }
 
-priv fn schedule(net: Network, tok: Tokenizer, mut jobs: Map<u64, Job>, key: u64, now: u64,
+priv fn schedule(net: Network, tok: Tokenizer, mut pool: Requests, key: u64, now: u64,
     mut out: std.bytes.Bytes) -> http.PullStep needs { Backend } {
-    let .Some(current) = jobs.remove(key) else { return .Abort }
+    let .Some(current) = pool.jobs.remove(key) else { return .Abort }
     if current.ready {
         out.push_bytes(current.pending.view_of())
-        if current.done { return .Done }
+        if current.done { release_slot(mut pool, move current); return .Done }
         current.pending.clear()
         current.ready = false
-        jobs.insert(key, move current)
+        pool.jobs.insert(key, move current)
         return .Wait
     }
     // Let the reactor admit other connections from the same burst.
-    if current.pos == 0 && now < current.collect_until && jobs.len()+1 < Backend.group_size() {
-        jobs.insert(key, move current)
+    if (current.pos == 0 || current.cache.resume) && now < current.collect_until && pool.jobs.len()+1 < Backend.group_size() {
+        pool.jobs.insert(key, move current)
         return .Wait
     }
     let keys: Vec<u64> = []
     let sampled = current.generation.response.temperature > 0.0
     let prefill = current.pos < current.prompt.len()
-    if !jobs.is_empty() && Backend.group_size() > 1 {
+    if !pool.jobs.is_empty() && Backend.group_size() > 1 {
         let limit = Backend.prefill_size()/Backend.group_size()
         if batchable(current, limit, prefill, current.speculate, sampled) {
-            for id in jobs.keys_view() {
-                if jobs.get_view(id) is .Some(other) && batchable(other, limit, prefill, current.speculate, sampled) {
+            for id in pool.jobs.keys_view() {
+                if pool.jobs.get_view(id) is .Some(other) && other.cache.resume == current.cache.resume &&
+                    batchable(other, limit, prefill, current.speculate, sampled) {
                     keys.push(id)
                     if keys.len()+1 == Backend.group_size() { break }
                 }
@@ -41,25 +43,26 @@ priv fn schedule(net: Network, tok: Tokenizer, mut jobs: Map<u64, Job>, key: u64
     }
     if keys.is_empty() {
         let step = progress(net, tok, mut current, mut out)
-        if step != .Done { jobs.insert(key, move current) }
+        if step == .Done { release_slot(mut pool, move current) }
+        else { pool.jobs.insert(key, move current) }
         return step
     }
     let group: Vec<Job> = []
     group.push(move current)
     for id in keys {
-        if jobs.remove(id) is .Some(other) { group.push(move other) }
+        if pool.jobs.remove(id) is .Some(other) { group.push(move other) }
     }
     advance_group(net, tok, mut group.view_of_mut(), prefill)
     for j in 0..keys.len() {
         let .Ok(other) = (try group.pop()) else { return .Abort }
-        jobs.insert(keys[keys.len()-1-j], move other)
+        pool.jobs.insert(keys[keys.len()-1-j], move other)
     }
     let .Ok(first) = (try group.pop()) else { return .Abort }
     out.push_bytes(first.pending.view_of())
-    if first.done { return .Done }
+    if first.done { release_slot(mut pool, move first); return .Done }
     first.pending.clear()
     first.ready = false
-    jobs.insert(key, move first)
+    pool.jobs.insert(key, move first)
     .Wait
 }
 
@@ -69,15 +72,16 @@ priv fn advance_group(net: Network, tok: Tokenizer, mut jobs: [Job], prefill: bo
     let h = net.config.hidden
     let size: u64 = if jobs.len() <= 2 { 2 } else { 4 }
     let verify = !prefill && jobs[0].speculate
+    let resume = prefill && jobs[0].cache.resume
     let width: u64 = if verify { 2 } else { 1 }
     if prefill {
         width = 4
         for j in jobs { width = std.num.max(width, j.prompt.len()-j.pos) }
-        width = Backend.group_width(width)
+        width = Backend.group_width(width, resume)
     }
     let ids = Vec.filled<u64>(size*width, 0)
     let options = Vec.filled<Sampling>(size, options_for(jobs[0]))
-    let cursor = Cursor { group: Vec.filled<Sequence>(size, Sequence {}) }
+    let cursor = Cursor { resume, group: Vec.filled<Sequence>(size, Sequence {}) }
     for i in 0..jobs.len() {
         let start = i*width
         let pos = jobs[i].pos
@@ -85,6 +89,12 @@ priv fn advance_group(net: Network, tok: Tokenizer, mut jobs: [Job], prefill: bo
         let count = if prefill { jobs[i].prompt.len()-pos } else { width }
         cursor.group[i] = Sequence { pos, count, previous: jobs[i].cache.previous, slot: jobs[i].cache.slot, bank: jobs[i].cache.bank }
         if prefill {
+            // Other requests can change the reduction order for a short prompt.
+            if jobs[i].prefix.narrow { jobs[i].prefix.end = 0 }
+            cursor.group[i].capture = capture_rows(jobs[i], count)
+            if cursor.group[i].capture > 0 {
+                jobs[i].generation.cache.cache_write_tokens = jobs[i].prefix.end-jobs[i].generation.cache.cached_tokens
+            }
             for t in 0..count { ids[start+t] = jobs[i].prompt[pos+t] }
         } else {
             ids[start] = jobs[i].token
@@ -99,6 +109,8 @@ priv fn advance_group(net: Network, tok: Tokenizer, mut jobs: [Job], prefill: bo
     for i in 0..jobs.len() {
         let seq = cursor.group[i]
         jobs[i].cache.previous = seq.previous
+        jobs[i].cache.resume = false
+        jobs[i].predictor.resume = false
         let start = i*width
         let at = if prefill { i } else { start }
         let count: u64 = if verify { 2 } else { 1 }
@@ -116,6 +128,7 @@ priv fn advance_group(net: Network, tok: Tokenizer, mut jobs: [Job], prefill: bo
         }
         jobs[i].pending = move output
         let kept = jobs[i].pos-seq.pos
+        cursor.group[i].capture = 0
         cursor.group[i].count = if jobs[i].done { 0 } else { kept }
         if jobs[i].done { continue }
         need_draft = true
@@ -127,7 +140,11 @@ priv fn advance_group(net: Network, tok: Tokenizer, mut jobs: [Job], prefill: bo
     let prior = hidden.view_of()
     let x = predict_hidden(net, p, mut cursor, 0, prior, next)
     let drafts = choose(net, final_rows(x, cursor.group, width, h), p.norm, Sampling { proposal: true })
-    for i in 0..jobs.len() { jobs[i].drafts[0] = drafts[i]; jobs[i].drafted = 1 }
+    for i in 0..jobs.len() {
+        if prefill && !jobs[i].done { jobs[i].predictor_filled = jobs[i].pos }
+        jobs[i].drafts[0] = drafts[i]
+        jobs[i].drafted = 1
+    }
 }
 
 priv fn final_rows(hidden: [f32], group: [Sequence], width: u64, h: u64) -> Vec<f32> {

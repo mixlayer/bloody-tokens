@@ -143,6 +143,13 @@ priv fn block_b(mut s: Spirv, base: u32, at: u64, col: bool) -> u32 {
     s.value(4457, 32, [p, if col { 24 } else { 23 }, s.u(8)])
 }
 
+priv fn store_block_state(mut s: Spirv, state: [u32], base: u32, width: u64) {
+    for j in 0..state.len() {
+        let ptr = s.value(65, 8, [STATE, 23, s.offset(base, 16*j)])
+        s.emit(4458, [ptr, s.value(61, 33, [state[j]]), 23, s.u(width)])
+    }
+}
+
 // A subgroup owns 16 value channels across all 128 keys. Update the
 // FP32 state S once per chunk. The matrices below are transposed so
 // the state and residuals can stay in registers as left operands.
@@ -157,10 +164,13 @@ priv fn delta_block_shader(hidden: u64, d: DeltaSpec) -> Vec<u32> {
     let h = s.quot(channel, s.u(d.value_dim))
     let mem = s.index(seq.slot, layout.size-layout.history, s.u(layout.memory))
     let cache = s.index(seq.bank, delta_memory(d), s.index(channel, d.key_dim, mem))
+    let saved = s.index(channel, d.key_dim, s.offset(prefix_address(mut s, d, seq.slot), delta_history(d)))
+    let cut = s.uint_at(s.offset(s.y, CAPTURES))
+    let source = s.pick(s.eq(s.param(RESTORE), s.u(1)), saved, cache)
     let state = tile_accumulators(mut s, 16, d.key_dim)
     let resume = s.when(s.lt(s.u(0), seq.pos))
     for j in 0..d.key_dim/16 {
-        let ptr = s.value(65, 8, [STATE, 23, s.offset(cache, 16*j)])
+        let ptr = s.value(65, 8, [STATE, 23, s.offset(source, 16*j)])
         s.put(state[j], s.value(4457, 33, [ptr, 23, s.u(d.key_dim)]))
     }
     s.join(resume)
@@ -204,11 +214,11 @@ priv fn delta_block_shader(hidden: u64, d: DeltaSpec) -> Vec<u32> {
         let prev = s.value(133, 33, [s.value(61, 33, [state[j]]), scale])
         s.put(state[j], s.value(4459, 33, [e, k, prev]))
     }
+    let save = s.when(s.eq(s.offset(lp.index, 16), cut))
+    store_block_state(mut s, state, saved, d.key_dim)
+    s.join(save)
     s.end_loop(lp, 16)
-    for j in 0..d.key_dim/16 {
-        let ptr = s.value(65, 8, [STATE, 23, s.offset(cache, 16*j)])
-        s.emit(4458, [ptr, s.value(61, 33, [state[j]]), 23, s.u(d.key_dim)])
-    }
+    store_block_state(mut s, state, cache, d.key_dim)
     s.join(active)
     finish_shader(mut s)
 }

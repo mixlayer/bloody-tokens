@@ -22,19 +22,34 @@ priv fn delta_layout(hidden: u64, d: DeltaSpec) -> DeltaLayout {
 // preceding taps for each tile before independent subgroups start writing.
 priv const CONV_ROWS: u64 = 32
 
+// One persistent checkpoint per slot, outside the four verification banks.
+// These parameter words are only live during a stack dispatch.
+priv const PREFIX_BASE: u64 = 4
+priv const RESTORE: u64 = 5
+priv const CAPTURES: u64 = 8
+priv fn prefix_words(d: DeltaSpec) -> u64 { delta_history(d)+delta_memory(d) }
+
+priv fn prefix_address(mut s: Spirv, d: DeltaSpec, slot: u32) -> u32 {
+    s.index(slot, prefix_words(d), s.param(PREFIX_BASE))
+}
+
 priv fn conv_history_shader(hidden: u64, d: DeltaSpec) -> Vec<u32> {
     let s = compute_shader()
     let layout = delta_layout(hidden, d)
     let stride = s.param(1)
     let row = s.times(s.y, s.u(CONV_ROWS))
-    let seq = s.sequence(s.quot(row, stride))
+    let id = s.quot(row, stride)
+    let seq = s.sequence(id)
     let start = s.rem(row, stride)
     let active = s.when(s.lt(start, seq.count))
     let channel = s.index(s.x, 32, s.lane)
     let first = s.eq(start, s.u(0))
     let reset = s.eq(seq.pos, s.u(0))
     let slot = s.index(seq.slot, layout.size-layout.history, s.u(layout.history))
-    let history = s.index(seq.bank, delta_history(d), s.plus(slot, channel))
+    let live = s.index(seq.bank, delta_history(d), s.plus(slot, channel))
+    let saved = s.plus(prefix_address(mut s, d, seq.slot), channel)
+    let restore = s.eq(s.pick(first, s.param(RESTORE), s.u(0)), s.u(1))
+    let history = s.pick(restore, saved, live)
     let prior = s.pick(first, s.u(0), s.minus(row, s.u(d.taps-1)))
     let dst = s.index(s.y, delta_history(d), channel)
     for k in 0..d.taps-1 {
@@ -44,6 +59,16 @@ priv fn conv_history_shader(hidden: u64, d: DeltaSpec) -> Vec<u32> {
         let sample = s.pickf(first, s.pickf(reset, s.f(0.0), cached), previous)
         s.write(INPUT, s.offset(dst, offset), sample)
     }
+    // The first tile alone owns the snapshot. Read the unmodified raw
+    // projections here, before any convolution tile overwrites them.
+    let cut = s.uint_at(s.offset(id, CAPTURES))
+    let save = s.when(s.lt(s.u(0), s.pick(first, cut, s.u(0))))
+    let begin = s.minus(s.plus(row, cut), s.u(d.taps-1))
+    for k in 0..d.taps-1 {
+        let sample = s.read(OUTPUT, s.index(s.offset(begin, k), delta_rows(d), channel))
+        s.write(STATE, s.offset(saved, k*delta_channels(d)), sample)
+    }
+    s.join(save)
     s.join(active)
     finish_shader(mut s)
 }
@@ -64,6 +89,8 @@ priv fn conv_shader(hidden: u64, d: DeltaSpec, batch: u64, tiled: bool) -> Vec<u
     let offset = s.times(seq.slot, s.u(layout.size-layout.history))
     let cur = s.index(bank, delta_history(d), s.offset(offset, layout.history))
     let base = s.index(s.x, width, s.lane)
+    let saved = if batch > 4 && !tiled { prefix_address(mut s, d, seq.slot) } else { 0 }
+    let source = if batch > 4 && !tiled { s.pick(s.eq(s.param(RESTORE), s.u(1)), saved, cur) } else { cur }
     let is_query = s.lt(s.x, s.u(d.keys))
     let normalize = s.lt(s.x, s.u(2*d.keys))
     let factor = s.pickf(is_query, s.f(1.0 / width.to_f32().sqrt()), s.f(1.0))
@@ -76,7 +103,7 @@ priv fn conv_shader(hidden: u64, d: DeltaSpec, batch: u64, tiled: bool) -> Vec<u
             weights.push(s.read(STATE, s.offset(at, layout.conv)))
             if k+1 < d.taps {
                 if tiled { history.push(s.read(INPUT, s.index(s.y, delta_history(d), at))) }
-                else { history.push(s.pickf(first, zero, s.read(STATE, s.plus(cur, at)))) }
+                else { history.push(s.pickf(first, zero, s.read(STATE, s.plus(source, at)))) }
             }
         }
     }
@@ -121,6 +148,17 @@ priv fn conv_shader(hidden: u64, d: DeltaSpec, batch: u64, tiled: bool) -> Vec<u
         }
     }
     if loop_info is .Some(lp) {
+        if !tiled {
+            let cut = s.uint_at(s.offset(s.y, CAPTURES))
+            let save = s.when(s.eq(s.offset(lp.index, 1), cut))
+            for j in 0..width/32 {
+                for k in 0..d.taps-1 {
+                    let dest = s.offset(s.plus(saved, base), j*32+k*channels)
+                    s.write(STATE, dest, history[j*(d.taps-1)+k])
+                }
+            }
+            s.join(save)
+        }
         for i in 0..history.len() { s.put(registers[i], history[i]) }
         s.end_loop(lp, 1)
         // Only the last live tile advances the persistent history.
@@ -172,6 +210,10 @@ priv fn recurrence_shader(hidden: u64, d: DeltaSpec, batch: u64, shuffle: bool) 
     let start_row = s.times(s.y, s.param(1))
     let row = s.plus(offset, s.offset(s.index(channel, d.key_dim, column), layout.memory))
     let cur = s.index(bank, delta_memory(d), row)
+    let saved = if batch > 4 {
+        s.index(channel, d.key_dim, s.plus(column, s.offset(prefix_address(mut s, d, seq.slot), delta_history(d))))
+    } else { 0 }
+    let source = if batch > 4 { s.pick(s.eq(s.param(RESTORE), s.u(1)), saved, cur) } else { cur }
     let h = s.quot(channel, s.u(d.value_dim))
     let key_head = s.quot(h, s.u(d.values/d.keys))
     let qbase = s.index(key_head, d.key_dim, column)
@@ -180,7 +222,7 @@ priv fn recurrence_shader(hidden: u64, d: DeltaSpec, batch: u64, shuffle: bool) 
     let zero = s.f(0.0)
     let state: Vec<u32> = []
     for j in 0..span*channels {
-        state.push(s.pickf(first, zero, s.read(STATE, s.offset(cur, delta_column(j, columns)))))
+        state.push(s.pickf(first, zero, s.read(STATE, s.offset(source, delta_column(j, columns)))))
     }
     let registers: Vec<u32> = []
     let loop_info: Option<ShaderLoop> = .None
@@ -235,6 +277,10 @@ priv fn recurrence_shader(hidden: u64, d: DeltaSpec, batch: u64, shuffle: bool) 
         s.join(end)
     }
     if loop_info is .Some(lp) {
+        let cut = s.uint_at(s.offset(s.y, CAPTURES))
+        let save = s.when(s.eq(s.offset(lp.index, 1), cut))
+        for j in 0..state.len() { s.write(STATE, s.offset(saved, delta_column(j, columns)), state[j]) }
+        s.join(save)
         for i in 0..state.len() { s.put(registers[i], state[i]) }
         s.end_loop(lp, 1)
         for j in 0..registers.len() { s.write(STATE, s.offset(cur, delta_column(j, columns)), s.getf(registers[j])) }

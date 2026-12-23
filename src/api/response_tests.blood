@@ -4,19 +4,24 @@ test "non-streaming response reports the limit and actual token usage" {
     let g = generation(Options { max_output_tokens: 1 }, 12, 1000000000)
     let out = std.bytes.Bytes.new()
     g.count = 1
+    g.cache = InputDetails { cached_tokens: 4, cache_write_tokens: 4 }
     append_text(mut g, "ok", false, mut out)
     finish(mut g, false, mut out)
     let v = std.json.Value.parse_bytes(out)?
     assert v.get("status")?.as_str() == .Some("incomplete")
     assert v.get("incomplete_details")?.get("reason")?.as_str() == .Some("max_output_tokens")
     assert v.get("usage")?.get("total_tokens")?.as_u64() == .Some(13)
+    let details = v.get("usage")?.get("input_tokens_details")?
+    assert details.get("cached_tokens")?.as_u64() == .Some(4)
+    assert details.get("cache_write_tokens")?.as_u64() == .Some(4)
     let msg = v.get("output")?.at(0)?
     assert msg.get("type")?.as_str() == .Some("message")
     assert msg.get("content")?.at(0)?.get("text")?.as_str() == .Some("ok")
 }
 
 test "SSE joins split UTF-8 and escapes embedded newlines" {
-    let g = generation(Options { format: .Events }, 6, 100)
+    let g = generation(Options { format: .Events }, 36, 100)
+    g.cache = InputDetails { cached_tokens: 16 }
     let out = std.bytes.Bytes.new()
     start_events(mut g, mut out)
     let bytes = std.bytes.of_str("☀\n\"")
@@ -32,7 +37,12 @@ test "SSE joins split UTF-8 and escapes embedded newlines" {
         let data = std.json.Value.parse(line[6..line.len()])?
         assert data.get("sequence_number")?.as_u64() == .Some(index)
         if index == 4 { assert data.get("delta")?.as_str() == .Some(g.text.clone()) }
-        if index == 8 { assert data.get("type")?.as_str() == .Some("response.completed") }
+        if index == 8 {
+            assert data.get("type")?.as_str() == .Some("response.completed")
+            let details = data.get("response")?.get("usage")?.get("input_tokens_details")?
+            assert details.get("cached_tokens")?.as_u64() == .Some(16)
+            assert details.get("cache_write_tokens")?.as_u64() == .Some(0)
+        }
         index += 1
     }
     assert index == 9

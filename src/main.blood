@@ -12,6 +12,7 @@ priv struct Cli {
     @cli.Command(help: "Keep the original vocabulary projection for GPU draft proposals") full_draft_head: bool,
     @cli.Command(default: "3", help: "GPU draft steps per single request (1 or 3)") mtp_steps: u32,
     @cli.Command(help: "Disable verified multi-token prediction") no_mtp: bool,
+    @cli.Command(help: "Process the entire prompt every turn and retain no reusable prefix") no_prefix_cache: bool,
     @cli.Command(default: "20", help: "CPU inference threads") threads: u32,
 }
 
@@ -73,7 +74,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
     } else {
         provide { std.Unsafe } {
             provide { Vk, VkExtension } {
-                let gpu = Device { compact: !args.full_draft_head }
+                let gpu = Device { compact: !args.full_draft_head, reuse: !args.no_prefix_cache }
                 let slots = if args.serve.is_some() { args.parallel.to_u64() } else { 1 }
                 try { open_gpu(mut gpu, cfg, args.context.to_u64(), slots)? } catch {
                     ModelError { message } => {

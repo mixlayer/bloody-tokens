@@ -1,0 +1,91 @@
+namespace bloody_tokens
+
+priv struct PromptPrefix {
+    tokens: Vec<u32>,
+    narrow: bool,
+    next: u32,
+    predicted: bool,
+    cache: Cursor,
+    predictor: Cursor,
+    stamp: u64,
+}
+
+// Idle entries own the same storage as live requests. Removing an entry
+// on admission keeps abandoned, failed and in-flight writes private.
+priv struct Requests {
+    jobs: Map<u64, Job> = Map.new<u64, Job>(),
+    idle: Map<u64, PromptPrefix> = Map.new<u64, PromptPrefix>(),
+    clock: u64 = 0,
+}
+
+priv fn matches_prompt(p: PromptPrefix, job: Job) -> bool {
+    let n = p.tokens.len()
+    if p.narrow != job.prefix.narrow || n > job.prefix.end { return false }
+    // The MTP state at t depends on the confirmed token at t+1.
+    if job.speculate && (!p.predicted || p.next.to_u64() != job.prompt[n]) { return false }
+    for i in 0..n {
+        if p.tokens[i].to_u64() != job.prompt[i] { return false }
+    }
+    true
+}
+
+priv fn acquire_slot(mut pool: Requests, mut job: Job, slots: u64) -> bool {
+    let busy = Vec.filled<bool>(slots, false)
+    for active in pool.jobs.values_view() { busy[active.cache.slot] = true }
+    let slot = slots
+    let best: u64 = 0
+    let oldest = pool.clock+1
+    for i in 0..slots {
+        if busy[i] { continue }
+        if pool.idle.get_view(i) is .Some(p) {
+            if p.tokens.len() > best && matches_prompt(p, job) {
+                best = p.tokens.len()
+                slot = i
+            } else if best == 0 && p.stamp < oldest {
+                oldest = p.stamp
+                slot = i
+            }
+        } else if best == 0 && oldest > 0 {
+            oldest = 0
+            slot = i
+        }
+    }
+    if slot == slots { return false }
+    job.cache.slot = slot
+    job.predictor.slot = slot
+    if pool.idle.remove(slot) is .Some(p) && best > 0 {
+        job.cache = move p.cache
+        job.cache.resume = true
+        job.pos = best
+        job.generation.cache.cached_tokens = best
+        if best == job.prefix.end { snapshot_delta(mut job.cache) }
+        if p.predicted && p.next.to_u64() == job.prompt[best] {
+            job.predictor = move p.predictor
+            job.predictor.resume = true
+            job.predictor_filled = best
+        }
+    }
+    true
+}
+
+priv fn capture_rows(job: Job, count: u64) -> u64 {
+    if job.prefix.end > job.pos && job.prefix.end <= job.pos+count { job.prefix.end-job.pos } else { 0 }
+}
+
+priv fn release_slot(mut pool: Requests, move job: Job) {
+    let n = job.prefix.end
+    let status = job.generation.response.status
+    if n == 0 || (status != "completed" && status != "incomplete") ||
+        n != job.generation.cache.cached_tokens+job.generation.cache.cache_write_tokens { return }
+    let tokens = Vec.filled<u32>(n, 0)
+    for i in 0..n { tokens[i] = job.prompt[i].to_u32() }
+    let predicted = job.predictor_filled >= n
+    let slot = job.cache.slot
+    if !trim_cursor(mut job.cache, n) { return }
+    if predicted {
+        if !trim_cursor(mut job.predictor, n) { return }
+    } else { job.predictor = Cursor { slot } }
+    pool.clock += 1
+    pool.idle.insert(slot, PromptPrefix { tokens: move tokens, narrow: job.prefix.narrow, next: job.prompt[n].to_u32(), predicted,
+        cache: move job.cache, predictor: move job.predictor, stamp: pool.clock })
+}

@@ -1,0 +1,109 @@
+namespace bloody_tokens
+
+priv fn prefix_job(n: u64, id: u64) -> Job {
+    Job { prompt: Vec.filled<u64>(n+8, id), prefix: PrefixPlan { end: n },
+        generation: generation(Options {}, n+8, 1), cache: Cursor {}, seed: 0, speculate: true }
+}
+
+priv fn seed_prefix(mut pool: Requests, slot: u64, n: u64, id: u64, predicted: bool) {
+    let job = prefix_job(n, id)
+    job.cache.slot = slot
+    job.predictor.slot = slot
+    job.predictor_filled = if predicted { n } else { 0 }
+    job.generation.response.status = "completed"
+    job.generation.cache.cache_write_tokens = n
+    release_slot(mut pool, move job)
+}
+
+test "reuse requires exact IDs, compatible prefill and a confirmed predictor lookahead" {
+    let pool = Requests {}
+    seed_prefix(mut pool, 0, 80, 11, true)
+    let .Some(saved) = pool.idle.get_view(0) else { assert false; return }
+    let job = prefix_job(96, 11)
+    assert matches_prompt(saved, job)
+    job.prompt[79] = 42
+    assert !matches_prompt(saved, job)
+    job.prompt[79] = 11
+    job.prompt[80] = 42
+    assert !matches_prompt(saved, job)
+    job.speculate = false
+    assert matches_prompt(saved, job)
+    job.prefix.narrow = true
+    assert !matches_prompt(saved, job)
+    job.prefix.narrow = false
+    job.prefix.end = 64
+    assert !matches_prompt(saved, job)
+    seed_prefix(mut pool, 1, 80, 11, false)
+    let .Some(no_draft) = pool.idle.get_view(1) else { assert false; return }
+    assert !matches_prompt(no_draft, prefix_job(96, 11))
+}
+
+test "longest matching idle prefix wins and cancellation invalidates the slot" {
+    let pool = Requests {}
+    seed_prefix(mut pool, 0, 80, 7, true)
+    seed_prefix(mut pool, 1, 112, 7, true)
+    let first = prefix_job(128, 7)
+    assert acquire_slot(mut pool, mut first, 2)
+    assert first.pos == 112 && first.cache.slot == 1 && first.predictor.slot == 1
+    assert first.generation.cache.cached_tokens == 112 && first.cache.resume && first.predictor.resume
+    assert capture_rows(first, 15) == 0 && capture_rows(first, 16) == 16
+    pool.jobs.insert(3, move first)
+    let second = prefix_job(128, 7)
+    assert acquire_slot(mut pool, mut second, 2)
+    assert second.pos == 80 && second.cache.slot == 0
+    pool.jobs.insert(4, move second)
+    let next = prefix_job(128, 7)
+    assert !acquire_slot(mut pool, mut next, 2)
+    let _ = pool.jobs.remove(3)
+    assert acquire_slot(mut pool, mut next, 2)
+    assert next.pos == 0 && next.cache.slot == 1
+    next.generation.cache.cache_write_tokens = next.prefix.end
+    next.generation.response.status = "failed"
+    release_slot(mut pool, move next)
+    assert pool.idle.is_empty()
+}
+
+test "miss uses an empty slot before evicting the least recently used prefix" {
+    let pool = Requests {}
+    seed_prefix(mut pool, 1, 80, 1, false)
+    let job = prefix_job(80, 2)
+    assert acquire_slot(mut pool, mut job, 2)
+    assert job.cache.slot == 0 && job.pos == 0
+    seed_prefix(mut pool, 0, 80, 2, false)
+    let other = prefix_job(80, 3)
+    assert acquire_slot(mut pool, mut other, 2)
+    assert other.cache.slot == 1 && pool.idle.contains(0)
+}
+
+test "CPU prefix keeps the matched KV rows and the corresponding recurrent state" {
+    let state = Cursor { bank: 2, layers: [
+        Cache { history: [1.0], state: [2.0] }, Cache {},
+        Cache { kv: 2, history: [3.0, 4.0, 5.0, 6.0], state: [7.0, 8.0, 9.0, 10.0] },
+    ] }
+    snapshot_delta(mut state)
+    state.layers[0].history[0] = 99.0
+    state.layers[0].state[0] = 99.0
+    state.undo.push(Cache {})
+    assert trim_cursor(mut state, 1)
+    assert state.bank == 0 && state.undo.is_empty() && state.saved.is_empty()
+    assert state.layers[0].history[0] == 1.0 && state.layers[0].state[0] == 2.0
+    assert state.layers[2].history.len() == 2 && state.layers[2].state.len() == 2
+    assert state.layers[2].history[1] == 4.0 && state.layers[2].state[1] == 8.0
+    assert !trim_cursor(mut state, 1)
+}
+
+test "resumed groups require the whole suffix to fit the final tiled pass" {
+    let job = prefix_job(1040, 7)
+    job.cache.resume = true
+    job.pos = 1008
+    job.generation.cache.cached_tokens = job.pos
+    job.prefix = gpu_prefix_plan(job.prompt.len())
+    assert !batchable(job, 256, true, true, false)
+    job.prompt = Vec.filled<u64>(1100, 7)
+    job.prefix = gpu_prefix_plan(job.prompt.len())
+    assert !batchable(job, 256, true, true, false)
+    job.pos = 1024
+    job.generation.cache.cached_tokens = job.pos
+    assert batchable(job, 256, true, true, false)
+    assert !batchable(job, 64, true, true, false)
+}

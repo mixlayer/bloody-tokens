@@ -10,8 +10,11 @@ test "Vulkan shader generation for sparse experts and stream mixers" {
         let f = FullSpec { heads: 16, kv_heads: 2, dim: 256, rotary: 64, theta: 1.0e7, gated: true,
             index: IndexSpec { budget: 2048, heads: 4, dim: 128, ratio: 4 } }
         verify_shader("index_key", rotary_shader(2048, f, 1.0e-6, true))?
-        verify_shader("index_compress", index_compress_shader(2048, f, 1.0e-6))?
-        verify_shader("index_score", index_score_shader(2048, f, 1.0e-6))?
+        verify_shader("index_compress", index_compress_shader(2048, f, 1.0e-6, false))?
+        verify_shader("index_score", index_score_shader(2048, f, 1.0e-6, false))?
+        verify_shader("paged_compress", index_compress_shader(2048, f, 1.0e-6, true))?
+        verify_shader("paged_score", index_score_shader(2048, f, 1.0e-6, true))?
+        verify_shader("paged_index_write", rotary_kernel(2048, f, 1.0e-6, true, false, true))?
         verify_shader("index_select", index_select_shader(f))?
         verify_shader("indexed_attention", attention_shader(2048, f))?
         verify_shader("route", route_shader(c))?

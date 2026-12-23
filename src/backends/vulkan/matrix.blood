@@ -34,22 +34,40 @@ priv fn supports_tiles(g: Device, physical: u64) -> bool needs { Vk, VkExtension
 priv fn create_compute_device(mut g: Device, physical: u64, family: u64) needs { Vk, VkExtension, std.Unsafe } fails { ModelError } {
     let p = g.scratch
     g.tiles = g.tiles && supports_tiles(g, physical)
+    // Prefer device addresses for long contexts. Both extensions are
+    // optional, and small contexts keep the direct descriptor path.
+    let address = record(p+512, [1000257000, 0, 0, 0])
+    Vk.features(physical, record(p, [1000059000, address]))
+    let enabled = std.ffi.MutPtr.from_raw<u32>(address)
+    let paged = g.context > 2*KV_PAGE && enabled.read_at(4) != 0
     let priority = record(p+64, [0x3f800000])
     let queue = record(p, [2, 0, pack(0, family), 1, priority])
-    if g.tiles {
-        let bf = record(p+128, [1000141000, 0, 1, 1])
-        let coop = record(p+160, [1000506000, bf, 1])
-        let memory = record(p+192, [1000211000, coop, 1, 0])
-        let name1 = c"VK_KHR_cooperative_matrix"
-        let name2 = c"VK_KHR_shader_bfloat16"
-        let name3 = c"VK_KHR_vulkan_memory_model"
-        let names = record(p+224, [name1.as_ptr(), name2.as_ptr(), name3.as_ptr()])
-        if Vk.device(physical, [3, memory, pack(0, 1), queue, 0, 0, 3, names, 0], 0, mut g.device) == 0 {
-            return
+    let name1 = c"VK_KHR_cooperative_matrix"
+    let name2 = c"VK_KHR_shader_bfloat16"
+    let name3 = c"VK_KHR_vulkan_memory_model"
+    let name4 = c"VK_KHR_buffer_device_address"
+    let names = record(p+224, [name1.as_ptr(), name2.as_ptr(), name3.as_ptr(), name4.as_ptr()])
+    for tiles in [true, false] {
+        if tiles && !g.tiles { continue }
+        for pages in [true, false] {
+            if pages && !paged { continue }
+            let extra = if pages { record(address, [1000257000, 0, 1, 0]) } else { 0 }
+            let bf = record(p+128, [1000141000, extra, 1, 1])
+            let coop = record(p+160, [1000506000, bf, 1])
+            let memory = record(p+192, [1000211000, coop, 1, 0])
+            let features = if tiles { memory } else { extra }
+            let count: u64 = if tiles { 3 } else { 0 }
+            let list = if tiles { names } else { names+24 }
+            if pages { count += 1 }
+            let result = Vk.device(physical, [3, features, pack(0, 1), queue, 0, 0, count, list, 0], 0, mut g.device)
+            if result == 0 {
+                g.tiles = tiles
+                if pages { g.pages.address_fn = Vk.proc(g.instance, c"vkGetBufferDeviceAddressKHR") }
+                return
+            }
+            if !tiles && !pages { vk_ok(result, "CreateDevice")? }
         }
-        g.tiles = false
     }
-    vk_ok(Vk.device(physical, [3, 0, pack(0, 1), queue, 0, 0, 0, 0, 0], 0, mut g.device), "CreateDevice")?
 }
 
 priv fn supports_fragments(mut g: Device) -> bool needs { Vk, std.Unsafe } fails { ModelError } {

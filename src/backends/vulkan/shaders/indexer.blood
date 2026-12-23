@@ -2,13 +2,8 @@ namespace bloody_tokens
 
 // Index keys follow the ordinary KV rows in each slot. After the last
 // token of a group arrives its first key becomes the compressed key.
-priv fn index_keys(mut s: Spirv, hidden: u64, f: FullSpec, slot: u32) -> u32 {
-    let start = cache_base(mut s, hidden, f, slot)
-    s.plus(start, s.times(s.param(0), s.u(2*full_kv(f))))
-}
-
-priv fn index_compress_shader(hidden: u64, f: FullSpec, eps: f32) -> Vec<u32> {
-    let s = compute_shader()
+priv fn index_compress_shader(hidden: u64, f: FullSpec, eps: f32, paged: bool) -> Vec<u32> {
+    let s = storage_shader(ShaderOptions { paged })
     let q = f.index
     let stride = s.param(1)
     let seq = s.sequence(s.quot(s.y, stride))
@@ -17,16 +12,21 @@ priv fn index_compress_shader(hidden: u64, f: FullSpec, eps: f32) -> Vec<u32> {
     let n = s.offset(s.plus(seq.pos, row), 1)
     let ready = s.when(s.eq(s.rem(n, s.u(q.ratio)), s.u(0)))
     let pos = s.minus(n, s.u(q.ratio))
-    let keys = index_keys(mut s, hidden, f, seq.slot)
-    let base = s.index(pos, q.dim, s.plus(keys, s.lane))
+    let keys: Vec<CacheRow> = []
+    for j in 0..q.ratio {
+        keys.push(cache_row(mut s, hidden, f, seq.slot, s.offset(pos, j), true))
+    }
     let values: Vec<u32> = []
     for i in 0..q.dim/32 {
         let v = s.f(0.0)
-        for j in 0..q.ratio { v = s.add(v, s.read(STATE, s.offset(base, j*q.dim+i*32))) }
+        for key in keys {
+            v = s.add(v, cache_read(mut s, key, s.offset(s.plus(key.offset, s.lane), i*32)))
+        }
         values.push(s.mul(v, s.f(1.0/q.ratio.to_f32())))
     }
     normalize_rotate(mut s, f, hidden, eps, pos, kv_offset(hidden, f)-q.dim, mut values)
-    for i in 0..values.len() { s.write(STATE, s.offset(base, i*32), values[i]) }
+    let base = s.plus(keys[0].offset, s.lane)
+    for i in 0..values.len() { cache_write(mut s, keys[0], s.offset(base, i*32), values[i]) }
     s.join(ready)
     s.join(live)
     finish_shader(mut s)
@@ -36,8 +36,8 @@ priv fn index_compress_shader(hidden: u64, f: FullSpec, eps: f32) -> Vec<u32> {
 // vectors. The common factor 1/sqrt(dim) does not change the ranking.
 priv const INDEX_WORKERS: u64 = 64
 
-priv fn index_score_shader(hidden: u64, f: FullSpec, eps: f32) -> Vec<u32> {
-    let s = compute_shader()
+priv fn index_score_shader(hidden: u64, f: FullSpec, eps: f32, paged: bool) -> Vec<u32> {
+    let s = storage_shader(ShaderOptions { paged })
     let q = f.index
     let stride = s.param(1)
     let seq = s.sequence(s.quot(s.y, stride))
@@ -46,7 +46,6 @@ priv fn index_score_shader(hidden: u64, f: FullSpec, eps: f32) -> Vec<u32> {
     let groups = s.quot(s.offset(pos, 1), s.u(q.ratio))
     let live = s.when(s.lt(row, seq.count))
     let needed = s.when(s.lt(s.u(q.budget/q.ratio), groups))
-    let keys = index_keys(mut s, hidden, f, seq.slot)
     let start = s.index(s.y, full_rows(f), s.offset(s.lane, full_rows(f)-(q.heads+1)*q.dim))
     let query: Vec<u32> = []
     for h in 0..q.heads {
@@ -57,10 +56,11 @@ priv fn index_score_shader(hidden: u64, f: FullSpec, eps: f32) -> Vec<u32> {
     }
     let scores = s.times(s.y, s.quot(s.param(0), s.u(q.ratio)))
     let lp = s.begin_loop(s.x, groups)
-    let at = s.index(lp.index, q.ratio*q.dim, s.plus(keys, s.lane))
+    let keys = cache_row(mut s, hidden, f, seq.slot, s.times(lp.index, s.u(q.ratio)), true)
+    let at = s.plus(keys.offset, s.lane)
     let score = s.f(0.0)
     let key: Vec<u32> = []
-    for i in 0..q.dim/32 { key.push(s.read(STATE, s.offset(at, i*32))) }
+    for i in 0..q.dim/32 { key.push(cache_read(mut s, keys, s.offset(at, i*32))) }
     for h in 0..q.heads {
         let v = s.f(0.0)
         for i in 0..q.dim/32 { v = s.add(v, s.mul(query[h*(q.dim/32)+i], key[i])) }
@@ -76,7 +76,7 @@ priv fn index_score_shader(hidden: u64, f: FullSpec, eps: f32) -> Vec<u32> {
 }
 
 // Find the kth largest nonnegative float via its ordered bits. This uses
-// bounded scratch per row even when the context grows to 262144 tokens.
+// bounded scratch per row independent of the context length.
 priv fn index_select_shader(f: FullSpec) -> Vec<u32> {
     let s = compute_shader()
     let q = f.index

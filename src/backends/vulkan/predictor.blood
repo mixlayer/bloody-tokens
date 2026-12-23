@@ -4,8 +4,8 @@ namespace bloody_tokens
 // prompt chunks need its KV cache, but no attention result or MLP output.
 // This is the same tiled FC, norm, QKV projection and cache writer as
 // the full pass. The last chunk always takes the full prediction path.
-priv fn cache_predictor(g: Device, cfg: Decoder, embed: Matrix, p: Predictor, slot: u64,
-    pos: u64, hidden: [f32], next: [u64]) -> bool needs { Vk, std.Unsafe } fails { ModelError } {
+priv fn cache_predictor(mut g: Device, cfg: Decoder, embed: Matrix, p: Predictor, slot: u64,
+    pos: u64, hidden: [f32], next: [u64]) -> bool needs { Vk, VkExtension, std.Unsafe } fails { ModelError } {
     if embed.role != .Shared || !is_tiled(g, embed) ||
         cfg.experts.count != 0 || cfg.full.index.budget != 0 || next.len() != GPU_BATCH ||
         p.stack.blocks.len() != 2 || !(p.stack.blocks[0].op is .Full) || !(p.stack.blocks[1].op is .SwiGLU) {
@@ -15,6 +15,7 @@ priv fn cache_predictor(g: Device, cfg: Decoder, embed: Matrix, p: Predictor, sl
     if g.failed || slot >= g.slots || pos+GPU_BATCH > g.context || hidden.len() != GPU_BATCH*h {
         fail bad_model("Invalid predictor cache range")
     }
+    ensure_cache(mut g, cfg.full, slot, pos+GPU_BATCH)?
     let params = std.ffi.MutPtr.from_raw<u32>(g.params.ptr)
     params.write_at(0, g.context.to_u32())
     params.write_at(1, GPU_BATCH.to_u32())

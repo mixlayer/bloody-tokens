@@ -2,6 +2,7 @@ namespace bloody_tokens
 
 priv layer Cpu(threads: u64): Backend needs { std.tasks.Tasks } {
     fn group_size() -> u64 { 1 }
+    fn group_context() -> u64 { 0 }
     fn group_width(tokens: u64, _resume: bool) -> u64 { tokens }
     fn prefill_size() -> u64 { 4 }
     fn prefix_plan(tokens: u64) -> PrefixPlan { PrefixPlan { end: prefix_boundary(tokens, 4) } }

@@ -1,0 +1,67 @@
+namespace bloody_tokens
+
+// PhysicalStorageBuffer pointers use a pair of 32-bit words. This keeps
+// shaderInt64 optional. All addresses come from coherent host tables and
+// only live token positions may select a page.
+priv const ADDRESS_PAIR: u32 = 38
+priv const PAGE_PTR: u32 = 39
+priv const ELEMENT_PTR: u32 = 40
+
+priv fn page_types(mut s: Spirv) {
+    s.emit(23, [ADDRESS_PAIR, 3, 2])
+    s.emit(32, [PAGE_PTR, 5349, if s.vector_cache { 50 } else { 11 }])
+    s.emit(32, [ELEMENT_PTR, 5349, if s.vector_cache { 48 } else { 4 }])
+}
+
+@derive(Copy)
+priv struct CacheRow { page: u32 = 0, offset: u32 = 0 }
+
+priv fn page_pointer(mut s: Spirv, table: u32) -> u32 {
+    let words: Vec<u32> = []
+    if s.vector_cache {
+        let addr = s.read4(STATE, s.quot(table, s.u(4)))
+        for i in 0..2 { words.push(s.value(81, 4, [addr, i.to_u32()])) }
+    } else {
+        for i in 0..2 { words.push(s.read(STATE, s.offset(table, i))) }
+    }
+    let pair = s.value(80, ADDRESS_PAIR, [s.value(124, 3, [words[0]]), s.value(124, 3, [words[1]])])
+    s.value(124, PAGE_PTR, [pair])
+}
+
+// The optional index keys follow the full KV rows in each page. Offsets
+// count FP32 words here and are converted to vec4 indices by vector loads.
+priv fn cache_row(mut s: Spirv, hidden: u64, f: FullSpec, slot: u32, token: u32, index: bool) -> CacheRow {
+    let base = s.u(kv_offset(hidden, f))
+    let size = s.param(0)
+    let pos = token
+    let page: u32 = 0
+    if s.paged {
+        let pages = s.quot(s.offset(size, KV_PAGE-1), s.u(KV_PAGE))
+        let id = s.plus(s.times(slot, pages), s.quot(token, s.u(KV_PAGE)))
+        page = page_pointer(mut s, s.index(id, 4, base))
+        base = s.u(0)
+        size = s.u(KV_PAGE)
+        pos = s.rem(token, size)
+    } else {
+        base = s.index(s.times(slot, size), cache_width(f), base)
+    }
+    let offset = if index {
+        s.index(pos, f.index.dim, s.index(size, 2*full_kv(f), base))
+    } else { s.index(pos, 2*full_kv(f), base) }
+    CacheRow { page, offset }
+}
+
+priv fn cache_read(mut s: Spirv, row: CacheRow, at: u32) -> u32 {
+    if !s.paged {
+        return if s.vector_cache { s.read4(STATE, at) } else { s.read(STATE, at) }
+    }
+    let ptr = s.value(65, ELEMENT_PTR, [row.page, 23, at])
+    if s.vector_cache { s.value(61, 48, [ptr, 2, 16]) } else { s.value(61, 4, [ptr, 2, 4]) }
+}
+
+priv fn cache_write(mut s: Spirv, row: CacheRow, at: u32, value: u32) {
+    if s.paged {
+        let ptr = s.value(65, ELEMENT_PTR, [row.page, 23, at])
+        s.emit(62, [ptr, value, 2, 4]) // Aligned 4
+    } else { s.write(STATE, at, value) }
+}

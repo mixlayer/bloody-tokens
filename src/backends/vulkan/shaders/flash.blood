@@ -15,16 +15,15 @@ priv fn flash_column(mut s: Spirv) -> u32 {
     s.index(s.quot(s.lane, s.u(4)), 128, s.times(s.rem(s.lane, s.u(4)), s.u(2)))
 }
 
-priv fn flash_kv_shader(hidden: u64, f: FullSpec, context: u64) -> Vec<u32> {
-    let s = storage_shader(ShaderOptions { vector_buffer: STATE })
+priv fn flash_kv_shader(hidden: u64, f: FullSpec, context: u64, paged: bool) -> Vec<u32> {
+    let s = storage_shader(ShaderOptions { vector_buffer: STATE, paged })
     let d = f.dim
     let index = s.quot(s.y, s.u(f.kv_heads))
     let group = s.rem(s.y, s.u(f.kv_heads))
     let seq = s.sequence(index)
     let count = s.plus(seq.pos, seq.count)
     let rows = s.value(199, 3, [s.offset(count, 15), s.u(0xfffffff0)])
-    let state = cache_base(mut s, hidden, f, seq.slot)
-    let src = s.index(group, 2*d, s.plus(state, s.times(s.lane, s.u(4))))
+    let src = s.index(group, 2*d, s.times(s.lane, s.u(4)))
     let base = flash_keys(mut s, f, context, index, group)
     // Two adjacent token rows supply the two halves of every V word.
     // K is used transposed, so its words instead pair adjacent channels.
@@ -43,17 +42,19 @@ priv fn flash_kv_shader(hidden: u64, f: FullSpec, context: u64) -> Vec<u32> {
     // stale cache entries cannot contribute even through 0 * NaN.
     let live: Vec<u32> = []
     let at: Vec<u32> = []
+    let cache: Vec<CacheRow> = []
     for r in 0..2 {
         let pos = s.offset(lp.index, r)
         live.push(s.lt(pos, count))
         let safe = s.pick(live[r], pos, s.u(0))
-        at.push(s.quot(s.index(safe, 2*full_kv(f), src), s.u(4)))
+        cache.push(cache_row(mut s, hidden, f, seq.slot, safe, false))
+        at.push(s.quot(s.plus(cache[r].offset, src), s.u(4)))
     }
     for j in 0..d/128 {
         let values: Vec<u32> = []
         for r in 0..2 {
-            let keys = s.read4(STATE, s.offset(at[r], j*32))
-            values.push(s.read4(STATE, s.offset(at[r], d/4+j*32)))
+            let keys = cache_read(mut s, cache[r], s.offset(at[r], j*32))
+            values.push(cache_read(mut s, cache[r], s.offset(at[r], d/4+j*32)))
             for i in 0..2 {
                 let x = s.value(81, 4, [keys, (2*i).to_u32()])
                 let y = s.value(81, 4, [keys, (2*i+1).to_u32()])

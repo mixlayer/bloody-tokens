@@ -1,0 +1,57 @@
+namespace bloody_tokens
+
+// A page spans the same tokens in every attention layer, including MTP.
+// Slots grow independently and keep their high-water allocation for reuse.
+// The command buffers only reference a small, stable table in each layer.
+priv const KV_PAGE: u64 = 4096
+priv const DEVICE_ADDRESS: u64 = 0x20000
+
+priv struct CachePages {
+    address_fn: u64 = 0,
+    tables: Vec<u64> = [], // mapped table pointers in [layer, slot] order
+    counts: Vec<u64> = [],
+}
+
+priv fn page_count(tokens: u64) -> u64 { (tokens+KV_PAGE-1)/KV_PAGE }
+
+priv fn bind_cache(mut g: Device, data: [u8], slots: u64) -> u64 needs { Vk, std.Unsafe } fails { ModelError } {
+    // Each address occupies a vec4, so scalar and vector shaders can both
+    // access the table using the same binding as the normalization weights.
+    let stride = page_count(g.context)*16
+    let size = data.len()+slots*stride
+    let table = allocate_buffer(g, size, 32, [7, 6])?
+    g.buffers.push(table)
+    let _ = Vk.upload(table.ptr, data, data.len())
+    for i in 0..slots { g.pages.tables.push(table.ptr+data.len()+i*stride) }
+    storage_set(g, table, size)?
+}
+
+priv fn ensure_cache(mut g: Device, f: FullSpec, slot: u64, end: u64)
+    needs { Vk, VkExtension, std.Unsafe } fails { ModelError } {
+    if g.pages.address_fn == 0 || g.pages.tables.is_empty() { return }
+    let layers = g.pages.tables.len()/g.slots
+    let bytes = KV_PAGE*cache_width(f)*4
+    while g.pages.counts[slot] < page_count(end) {
+        let page = g.pages.counts[slot]
+        // Group layers into allocations, staying below the device's
+        // per-buffer limit even for models with many full-attention layers.
+        let first: u64 = 0
+        while first < layers {
+            let count = std.num.min(layers-first, 1_073_741_824/bytes)
+            if count == 0 { fail bad_model("Vulkan KV page exceeds 1 GiB per layer") }
+            let b = allocate_buffer(g, count*bytes, 32 | DEVICE_ADDRESS, [1, 6])?
+            g.buffers.push(b)
+            let info = record(g.scratch, [1000244001, 0, b.handle])
+            let address = VkExtension.buffer_address(g.pages.address_fn, g.device, info)
+            if address == 0 { fail bad_model("Vulkan KV page has no device address") }
+            for i in 0..count {
+                let table = g.pages.tables[(first+i)*g.slots+slot]
+                let target = std.ffi.MutPtr.from_raw<u64>(table)
+                target.write_at(2*page, address+i*bytes)
+                target.write_at(2*page+1, 0)
+            }
+            first += count
+        }
+        g.pages.counts[slot] += 1
+    }
+}

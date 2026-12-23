@@ -254,10 +254,38 @@ priv fn check_chunked_prefill(net: Network, prompt: [u64]) needs { Backend } {
     assert !Backend.failed()
 }
 
+// Allocate a second page, restore a checkpoint inside the first and
+// replay across the boundary. Growing the cache must preserve every row.
+priv fn check_page_replay(net: Network, prompt: [u64]) needs { Backend } {
+    let tokens: Vec<u64> = []
+    for i in 0..GPU_BATCH { tokens.push(prompt[i%prompt.len()]) }
+    let cursor = Cursor { slot: 3 }
+    let start = KV_PAGE-GPU_BATCH
+    let pos: u64 = 0
+    while pos < start {
+        let _ = forward(net, mut cursor, pos, tokens, false)
+        pos += GPU_BATCH
+    }
+    let cut = GPU_BATCH-16
+    cursor.capture = cut
+    let expected = forward(net, mut cursor, start, tokens, false)
+    cursor.capture = 0
+    let next = forward(net, mut cursor, KV_PAGE, [prompt[0]], false)
+    cursor.resume = true
+    let tail = forward(net, mut cursor, start+cut, tokens.view_of()[cut..GPU_BATCH], false)
+    assert_identical(tail, expected.view_of()[cut*net.config.hidden..expected.len()])
+    cursor.resume = false
+    assert_identical(forward(net, mut cursor, KV_PAGE, [prompt[0]], false), next)
+    assert !Backend.failed()
+}
+
 // The same slot can move between solo and batched execution at every
 // step. A padded solo pass must ignore metadata from the previous group.
 priv fn check_gpu_sequences(net: Network, tok: Tokenizer, prompt: [u64], ref: Reference) needs { Backend } {
     if Backend.prefill_size() >= 513 && net.config.experts.count == 0 { check_chunked_prefill(net, prompt) }
+    if Backend.prefill_size() == GPU_BATCH && Backend.group_context() > KV_PAGE && Backend.prefix_plan(KV_PAGE).end > 0 {
+        check_page_replay(net, prompt)
+    }
     let options: Vec<Sampling> = []
     for i in 0..4 { options.push(Sampling { temperature: 1.0, top_p: 0.25+i.to_f32()*0.25, seed: 145, step: i.to_u32() }) }
     let selected = choose_rows(net, zeros(4*net.config.hidden), net.norm, options)
@@ -325,7 +353,10 @@ test "official checkpoint inference" {
                     provide { Vk, VkExtension } {
                         let optional = !std.sys.Env.var("QWEN_TEST_FALLBACK").is_some()
                         let gpu = Device { tiles: optional, shuffle: optional }
-                        open_gpu(mut gpu, cfg, GPU_BATCH+1, 4)?
+                        // Exercise the page tables on capable devices, and
+                        // the odd-sized contiguous binding in fallback mode.
+                        let context = if optional { cfg.max_positions } else { GPU_BATCH+1 }
+                        open_gpu(mut gpu, cfg, context, 4)?
                         provide { Nvidia(move gpu) } {
                             defer Backend.close()
                             check_checkpoint(dir, cfg, turns, expected)?

@@ -21,10 +21,6 @@ priv fn kv_vector_width(f: FullSpec) -> u64 {
     if f.dim%128 == 0 && f.index.dim%4 == 0 { 4 } else { 1 }
 }
 
-priv fn cache_base(mut s: Spirv, hidden: u64, f: FullSpec, slot: u32) -> u32 {
-    s.index(s.times(slot, s.param(0)), cache_width(f), s.u(kv_offset(hidden, f)))
-}
-
 priv fn partial_offset(f: FullSpec) -> u64 { GPU_BATCH*full_rows(f) }
 priv fn partial_stride(f: FullSpec, parts: u64) -> u64 { parts * (f.dim+2) }
 priv fn selection_offset(f: FullSpec) -> u64 { partial_offset(f) + GPU_BATCH*f.heads*partial_stride(f, if attention_heads(f) > 1 { PREFILL_PARTS } else { PARTS }) }
@@ -59,11 +55,11 @@ priv fn normalize_rotate(mut s: Spirv, f: FullSpec, hidden: u64, eps: f32, pos: 
 // Q and K use their own RMSNorm. The key pass also appends the unmodified
 // values. Text has one position for all rotary axes.
 priv fn rotary_shader(hidden: u64, f: FullSpec, eps: f32, key: bool) -> Vec<u32> {
-    rotary_kernel(hidden, f, eps, key, false)
+    rotary_kernel(hidden, f, eps, key, false, false)
 }
 
-priv fn rotary_kernel(hidden: u64, f: FullSpec, eps: f32, key: bool, tiled: bool) -> Vec<u32> {
-    let s = compute_shader()
+priv fn rotary_kernel(hidden: u64, f: FullSpec, eps: f32, key: bool, tiled: bool, paged: bool) -> Vec<u32> {
+    let s = storage_shader(ShaderOptions { paged })
     let stride = s.param(1)
     let seq = s.sequence(s.quot(s.y, stride))
     let row_in_seq = s.rem(s.y, stride)
@@ -74,10 +70,10 @@ priv fn rotary_kernel(hidden: u64, f: FullSpec, eps: f32, key: bool, tiled: bool
     let at = if key { s.offset(s.index(s.x, d, row), f.heads*full_stride(f)) }
         else { s.index(s.x, full_stride(f), row) }
     let components = kv_vector_width(f)
+    let cache = if key { cache_row(mut s, hidden, f, seq.slot, pos, false) } else { CacheRow {} }
     let dest = if key {
-        let base = cache_base(mut s, hidden, f, seq.slot)
         let col = s.index(s.x, 2*d, s.times(s.lane, s.u(components)))
-        s.index(pos, 2*full_kv(f), s.plus(base, col))
+        s.plus(cache.offset, col)
     } else { at }
     let weight = if key { hidden + d } else { hidden }
     let values: Vec<u32> = []
@@ -85,11 +81,11 @@ priv fn rotary_kernel(hidden: u64, f: FullSpec, eps: f32, key: bool, tiled: bool
     normalize_rotate(mut s, f, hidden, eps, pos, weight, mut values)
     if key && f.index.budget > 0 {
         let first = s.when(s.eq(s.x, s.u(0)))
-        let keys = index_keys(mut s, hidden, f, seq.slot)
-        let base = s.index(pos, f.index.dim, s.plus(keys, s.lane))
+        let keys = cache_row(mut s, hidden, f, seq.slot, pos, true)
+        let base = s.plus(keys.offset, s.lane)
         for j in 0..f.index.dim/32 {
             let raw = s.read(OUTPUT, s.offset(row, full_rows(f)-f.index.dim+j*32))
-            s.write(STATE, s.offset(base, j*32), raw)
+            cache_write(mut s, keys, s.offset(base, j*32), raw)
         }
         s.join(first)
     }
@@ -106,8 +102,8 @@ priv fn rotary_kernel(hidden: u64, f: FullSpec, eps: f32, key: bool, tiled: bool
     for j in 0..d/32 {
         if key {
             let col = j/components*32*components + j%components
-            s.write(STATE, s.offset(dest, col), values[j])
-            s.write(STATE, s.offset(dest, d + col), s.read(OUTPUT, s.offset(at, full_kv(f) + j*32)))
+            cache_write(mut s, cache, s.offset(dest, col), values[j])
+            cache_write(mut s, cache, s.offset(dest, d + col), s.read(OUTPUT, s.offset(at, full_kv(f) + j*32)))
         } else { s.write(OUTPUT, s.offset(dest, j*32), values[j]) }
     }
     s.join(active)
@@ -115,14 +111,14 @@ priv fn rotary_kernel(hidden: u64, f: FullSpec, eps: f32, key: bool, tiled: bool
 }
 
 priv fn attention_shader(hidden: u64, f: FullSpec) -> Vec<u32> {
-    attention_kernel(hidden, f, PARTS, 1, false)
+    attention_kernel(hidden, f, PARTS, 1, false, false)
 }
 
 // Query heads in the same group share a key and value. On long prompts
 // compute multiple online softmaxes for each load of the KV cache.
-priv fn attention_kernel(hidden: u64, f: FullSpec, parts: u64, heads: u64, shuffle: bool) -> Vec<u32> {
+priv fn attention_kernel(hidden: u64, f: FullSpec, parts: u64, heads: u64, shuffle: bool, paged: bool) -> Vec<u32> {
     let components = kv_vector_width(f)
-    let s = storage_shader(ShaderOptions { shuffle, vector_buffer: if components == 4 { STATE } else { 0 } })
+    let s = storage_shader(ShaderOptions { shuffle, paged, vector_buffer: if components == 4 { STATE } else { 0 } })
     let d = f.dim
     let row = if heads == 1 { s.y } else { s.x }
     let job = if heads == 1 { s.x } else { s.y }
@@ -134,8 +130,7 @@ priv fn attention_kernel(hidden: u64, f: FullSpec, parts: u64, heads: u64, shuff
     let row_in_seq = s.rem(row, stride)
     let length = s.pick(s.lt(row_in_seq, seq.count), s.offset(s.plus(seq.pos, row_in_seq), 1), s.u(0))
     let query = s.index(row, full_rows(f), s.index(head, full_stride(f), s.lane))
-    let base = cache_base(mut s, hidden, f, seq.slot)
-    let key = s.plus(base, s.index(group, 2*d, s.times(s.lane, s.u(components))))
+    let key = s.index(group, 2*d, s.times(s.lane, s.u(components)))
     let zero = s.f(0.0)
     let peak: Vec<u32> = []
     let mass: Vec<u32> = []
@@ -156,14 +151,15 @@ priv fn attention_kernel(hidden: u64, f: FullSpec, parts: u64, heads: u64, shuff
     }
     let lp = s.begin_loop(part, count)
     let token = indexed_key(mut s, f, row, length, lp.index)
-    let kv = s.index(token, 2*full_kv(f), key)
+    let cache = cache_row(mut s, hidden, f, seq.slot, token, false)
+    let kv = s.plus(cache.offset, key)
     let k: Vec<u32> = []
     let v: Vec<u32> = []
     if components == 4 {
         let start = s.quot(kv, s.u(4))
         for j in 0..span/4 {
-            let ks = s.read4(STATE, s.offset(start, j*32))
-            let vs = s.read4(STATE, s.offset(start, j*32+d/4))
+            let ks = cache_read(mut s, cache, s.offset(start, j*32))
+            let vs = cache_read(mut s, cache, s.offset(start, j*32+d/4))
             for i in 0..4 {
                 k.push(s.value(81, 4, [ks, i.to_u32()]))
                 v.push(s.value(81, 4, [vs, i.to_u32()]))
@@ -171,8 +167,8 @@ priv fn attention_kernel(hidden: u64, f: FullSpec, parts: u64, heads: u64, shuff
         }
     } else {
         for j in 0..span {
-            k.push(s.read(STATE, s.offset(kv, j*32)))
-            v.push(s.read(STATE, s.offset(kv, d+j*32)))
+            k.push(cache_read(mut s, cache, s.offset(kv, j*32)))
+            v.push(cache_read(mut s, cache, s.offset(kv, d+j*32)))
         }
     }
     for i in 0..heads {

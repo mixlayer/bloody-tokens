@@ -51,6 +51,7 @@ priv struct Sampling {
 // independent cursor, including the speculative checkpoint for its slot.
 priv service Backend {
     fn group_size() -> u64;
+    fn group_context() -> u64;
     fn group_width(tokens: u64, resume: bool) -> u64;
     fn prefill_size() -> u64;
     fn prefix_plan(tokens: u64) -> PrefixPlan;

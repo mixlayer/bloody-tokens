@@ -5,7 +5,7 @@ priv fn command_for(commands: Commands, n: u64) -> u64 {
     if i < commands.by_batch.len() { commands.by_batch[i] } else { 0 }
 }
 
-priv layer Nvidia(move gpu: Device): Backend needs { Vk, std.Unsafe } {
+priv layer Nvidia(move gpu: Device): Backend needs { Vk, VkExtension, std.Unsafe } {
     let lock: std.sync.Mutex<Device> = std.sync.Mutex.new(move gpu)
 
     fn prepare(mut m: Matrix) fails { ModelError } {
@@ -43,7 +43,7 @@ priv layer Nvidia(move gpu: Device): Backend needs { Vk, std.Unsafe } {
 
     fn prime_predictor(cfg: Decoder, embed: Matrix, p: Predictor, slot: u64, pos: u64, hidden: [f32], next: [u64]) -> bool {
         std.sync.Mutex.with<Device, bool>(lock) { mut g =>
-            try { cache_predictor(g, cfg, embed, p, slot, pos, hidden, next)? } catch {
+            try { cache_predictor(mut g, cfg, embed, p, slot, pos, hidden, next)? } catch {
                 ModelError { .. } => { g.failed = true; true },
             }
         }
@@ -99,10 +99,14 @@ priv layer Nvidia(move gpu: Device): Backend needs { Vk, std.Unsafe } {
             }
             for i in 0..size {
                 let seq = group[i]
-                if seq.pos + seq.count > g.context || seq.count > width || seq.slot >= g.slots ||
+                if seq.pos+seq.count > g.context || seq.count > width || seq.slot >= g.slots ||
+                    (size > 1 && (wide || stride >= 128) && seq.pos+seq.count > g.group_context) ||
                     seq.capture > seq.count || seq.capture%16 != 0 || (!g.reuse && (seq.capture > 0 || state.resume)) {
                     g.failed = true
                     return y
+                }
+                try { ensure_cache(mut g, cfg.full, seq.slot, seq.pos+seq.count)? } catch {
+                    ModelError { .. } => { g.failed = true; return y },
                 }
                 let base = SEQUENCES+i*4
                 params.write_at(CAPTURES+i, seq.capture.to_u32())
@@ -164,6 +168,10 @@ priv layer Nvidia(move gpu: Device): Backend needs { Vk, std.Unsafe } {
 
     fn group_size() -> u64 {
         std.sync.Mutex.with<Device, u64>(lock) { mut g => if g.grouped { 4 } else { 1 } }
+    }
+
+    fn group_context() -> u64 {
+        std.sync.Mutex.with<Device, u64>(lock) { mut g => g.group_context }
     }
 
     fn prefill_size() -> u64 { std.sync.Mutex.with<Device, u64>(lock) { mut g => prefill_limit(g) } }

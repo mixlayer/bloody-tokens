@@ -7,6 +7,8 @@ pub struct Spirv {
     locals: Vec<u32> = [],
     body: u64 = 0,
     shuffle: bool = false,
+    paged: bool = false,
+    vector_cache: bool = false,
     x: u32 = 0, y: u32 = 0, lane: u32 = 0,
 }
 
@@ -52,6 +54,7 @@ priv struct ShaderOptions {
     tiles: bool = false, warps: u64 = 1, vector_buffer: u32 = 0, shuffle: bool = false,
     panel_vectors: u64 = 0,
     pack_pairs: bool = false,
+    paged: bool = false,
 }
 
 priv fn storage_shader(options: ShaderOptions) -> Spirv {
@@ -59,11 +62,12 @@ priv fn storage_shader(options: ShaderOptions) -> Spirv {
     let warps = options.warps
     let vector = options.vector_buffer
     let panel = options.panel_vectors > 0
-    let s = Spirv { shuffle: options.shuffle }
+    let s = Spirv { shuffle: options.shuffle, paged: options.paged, vector_cache: vector == STATE }
     s.emit(17, [1])
     s.emit(17, [61])
     s.emit(17, [63])
     if s.shuffle || options.pack_pairs { s.emit(17, [65]) } // GroupNonUniformShuffle
+    if s.paged { s.emit(17, [5347]) } // PhysicalStorageBufferAddresses
     if tiles {
         s.emit(17, [5345]) // VulkanMemoryModel
         s.emit(17, [6022]) // CooperativeMatrixKHR
@@ -73,8 +77,12 @@ priv fn storage_shader(options: ShaderOptions) -> Spirv {
         s.emit(10, [0x5f565053, 0x5f52484b, 0x706f6f63, 0x74617265, 0x5f657669, 0x7274616d, 0x7869])
         s.emit(10, [0x5f565053, 0x5f52484b, 0x6f6c6662, 0x36317461, 0])
     }
+    if s.paged {
+        // SPV_KHR_physical_storage_buffer
+        s.emit(10, [0x5f565053, 0x5f52484b, 0x73796870, 0x6c616369, 0x6f74735f, 0x65676172, 0x6675625f, 0x726566])
+    }
     s.emit(11, [20, 0x4c534c47, 0x6474732e, 0x3035342e, 0]) // GLSL.std.450
-    s.emit(14, [0, if tiles { 3 } else { 1 }])
+    s.emit(14, [if s.paged { 5348 } else { 0 }, if tiles { 3 } else { 1 }])
     if warps == 1 { s.emit(15, [5, 21, 0x6e69616d, 0, 17, 18, 19]) }
     else { s.emit(15, [5, 21, 0x6e69616d, 0, 17, 18, 19, 42]) }
     s.emit(16, [21, 17, (32*warps).to_u32(), 1, 1])
@@ -127,6 +135,7 @@ priv fn storage_shader(options: ShaderOptions) -> Spirv {
     s.emit(32, [26, 7, 3])
     s.emit(32, [27, 7, 4])
     if tiles { matrix_types(mut s) }
+    if s.paged { page_types(mut s) }
     if warps > 1 {
         s.emit(59, [7, 42, 1]) // SubgroupId
     }

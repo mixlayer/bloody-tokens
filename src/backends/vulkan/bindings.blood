@@ -59,5 +59,6 @@ priv extern service Vk {
 }
 
 priv extern service VkExtension {
+    @indirect priv fn buffer_address(fp: u64, device: u64, info: u64) -> u64;
     @indirect priv fn matrix_properties(fp: u64, physical: u64, count: u64, data: u64) -> i32;
 }

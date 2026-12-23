@@ -43,6 +43,7 @@ priv fn validate_gpu(c: Decoder) fails { ModelError } {
 
 priv fn configure_kernels(mut g: Device, c: Decoder) needs { Vk, std.Unsafe } fails { ModelError } {
     let h = c.hidden
+    let paged = g.pages.address_fn != 0
     if g.tiles {
         if c.predictor && c.tied {
             install(mut g, "predictor_embed", predictor_norm_shader(h, c.epsilon, true))?
@@ -69,23 +70,23 @@ priv fn configure_kernels(mut g: Device, c: Decoder) needs { Vk, std.Unsafe } fa
     install(mut g, "residual", residual_shader())?
     if c.layers.contains(.Full) || c.predictor {
         if c.full.index.budget > 0 && g.context >= c.full.index.budget+c.full.index.ratio {
-            install(mut g, "index_compress", index_compress_shader(h, c.full, c.epsilon))?
-            install(mut g, "index_score", index_score_shader(h, c.full, c.epsilon))?
+            install(mut g, "index_compress", index_compress_shader(h, c.full, c.epsilon, paged))?
+            install(mut g, "index_score", index_score_shader(h, c.full, c.epsilon, paged))?
             install(mut g, "index_select", index_select_shader(c.full))?
         }
         install(mut g, "query", rotary_shader(h, c.full, c.epsilon, false))?
-        install(mut g, "key", rotary_shader(h, c.full, c.epsilon, true))?
+        install(mut g, "key", rotary_kernel(h, c.full, c.epsilon, true, false, paged))?
         if g.flash {
-            install(mut g, "flash_q", rotary_kernel(h, c.full, c.epsilon, false, true))?
-            install(mut g, "flash_kv", flash_kv_shader(h, c.full, g.context))?
-            install(mut g, "flash", flash_shader(c.full, g.context))?
+            install(mut g, "flash_q", rotary_kernel(h, c.full, c.epsilon, false, true, false))?
+            install(mut g, "flash_kv", flash_kv_shader(h, c.full, g.group_context, paged))?
+            install(mut g, "flash", flash_shader(c.full, g.group_context))?
             install(mut g, "flash_out", flash_out_shader(c.full))?
         }
-        install(mut g, "attention", attention_shader(h, c.full))?
+        install(mut g, "attention", attention_kernel(h, c.full, PARTS, 1, false, paged))?
         install(mut g, "merge", merge_shader(c.full, PARTS))?
         let heads = attention_heads(c.full)
         if heads > 1 {
-            install(mut g, "grouped_attention", attention_kernel(h, c.full, PREFILL_PARTS, heads, g.shuffle))?
+            install(mut g, "grouped_attention", attention_kernel(h, c.full, PREFILL_PARTS, heads, g.shuffle, paged))?
             install(mut g, "grouped_merge", merge_shader(c.full, PREFILL_PARTS))?
         }
     }
@@ -302,7 +303,14 @@ priv fn bind_gpu_block(mut g: Device, c: Decoder, mut b: Block) needs { Vk, std.
             else { layout.history + (layout.size-layout.history)*slots }
         },
     }
-    if g.grouped || b.op is .SwiGLU {
+    if g.pages.address_fn != 0 && b.op is .Full {
+        if g.grouped {
+            let set = bind_cache(mut g, data.view_of(), slots)?
+            b.sets = Vec.filled<u64>(slots, set)
+        } else {
+            for _ in 0..g.slots { b.sets.push(bind_cache(mut g, data.view_of(), 1)?) }
+        }
+    } else if g.grouped || b.op is .SwiGLU {
         // Stateless branches can share the same read-only norm across slots.
         let set = bind_storage(mut g, size*4, data.view_of())?
         b.sets = Vec.filled<u64>(g.slots, set)

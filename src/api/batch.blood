@@ -31,10 +31,13 @@ priv fn schedule(net: Network, tok: Tokenizer, mut pool: Requests, key: u64, now
     let prefill = current.pos < current.prompt.len()
     if !pool.jobs.is_empty() && Backend.group_size() > 1 {
         let limit = Backend.prefill_size()/Backend.group_size()
-        if batchable(current, limit, prefill, current.speculate, sampled) {
+        // Decode uses the persistent KV pages directly. Prefill shares
+        // transient attention workspace among the sequences in a batch.
+        let window = if prefill { Backend.group_context() } else { std.u64.MAX }
+        if current.prompt.len() <= window && batchable(current, limit, prefill, current.speculate, sampled) {
             for id in pool.jobs.keys_view() {
                 if pool.jobs.get_view(id) is .Some(other) && other.cache.resume == current.cache.resume &&
-                    batchable(other, limit, prefill, current.speculate, sampled) {
+                    other.prompt.len() <= window && batchable(other, limit, prefill, current.speculate, sampled) {
                     keys.push(id)
                     if keys.len()+1 == Backend.group_size() { break }
                 }

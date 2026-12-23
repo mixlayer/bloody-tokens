@@ -23,6 +23,7 @@ priv struct Device {
     grouped: bool = false,
     failed: bool = false,
     context: u64 = 0,
+    group_context: u64 = 0,
     max_range: u64 = 0,
     input_bytes: u64 = 0,
     output_bytes: u64 = 0,
@@ -36,6 +37,7 @@ priv struct Device {
     scratch: u64 = 0,
     memory: Vec<u32> = [],
     buffers: Vec<Allocation> = [],
+    pages: CachePages = CachePages {},
     input: Allocation = Allocation {},
     output: Allocation = Allocation {},
     layout: u64 = 0,
@@ -78,7 +80,7 @@ priv fn record(addr: u64, words: [u64]) -> u64 needs { std.Unsafe } {
 // discrete card without enough BAR space, upload to unmapped VRAM instead.
 // IO buffers always require coherent host access, preferably cached.
 priv fn allocate_buffer(g: Device, size: u64, usage: u64, priorities: [u32]) -> Allocation
-    needs { Vk } fails { ModelError } {
+    needs { Vk, std.Unsafe } fails { ModelError } {
     let d = g.device
     let b = Allocation {}
     vk_ok(Vk.buffer(d, [12, 0, 0, size, usage, 0, 0], 0, mut b.handle), "CreateBuffer")?
@@ -86,6 +88,8 @@ priv fn allocate_buffer(g: Device, size: u64, usage: u64, priorities: [u32]) -> 
     let req = Vec.filled<u64>(3, 0)
     Vk.requirements(d, b.handle, mut req.view_of_mut())
     let available = req[2]
+    let address = (usage & DEVICE_ADDRESS) != 0
+    let flags_info = if address { record(g.scratch+512, [1000060000, 0, 2]) } else { 0 }
     for required in priorities {
         for i in 0..g.memory[0].to_u64() {
             let flags = g.memory[1 + i*2]
@@ -93,9 +97,9 @@ priv fn allocate_buffer(g: Device, size: u64, usage: u64, priorities: [u32]) -> 
             if (available & bit) == 0 || (flags & required) != required { continue }
             available -= bit
             let memory: u64 = 0
-            if Vk.allocate(d, [5, 0, req[0], i], 0, mut memory) != 0 { continue }
+            if Vk.allocate(d, [5, flags_info, req[0], i], 0, mut memory) != 0 { continue }
             let ptr: u64 = 0
-            if (flags & 6) == 6 && Vk.map(d, memory, 0, size, 0, mut ptr) != 0 {
+            if !address && (flags & 6) == 6 && Vk.map(d, memory, 0, size, 0, mut ptr) != 0 {
                 Vk.free_memory(d, memory, 0)
                 continue
             }
@@ -186,7 +190,9 @@ priv fn open_gpu(mut g: Device, cfg: Decoder, context: u64, slots: u64) needs { 
     let family: u64 = 0
     while family < count.to_u64() && (info[6*family] & 2) == 0 { family += 1 }
     if family == count.to_u64() { fail bad_model("No Vulkan compute queue") }
+    g.context = context
     create_compute_device(mut g, physical, family)?
+    if g.pages.address_fn != 0 { g.pages.counts = Vec.filled<u64>(slots, 0) }
     let d = g.device
     vk_ok(Vk.fence(d, [8, 0, 0], 0, mut g.fence), "CreateFence")?
     Vk.queue(d, family.to_u32(), 0, mut g.queue)
@@ -200,15 +206,19 @@ priv fn open_gpu(mut g: Device, cfg: Decoder, context: u64, slots: u64) needs { 
     vk_ok(Vk.descriptors(d, [33, 0, pack(0,capacity), 1, record(p, [pack(7,4*capacity)])], 0, mut g.descriptors), "CreateDescriptorPool")?
     vk_ok(Vk.commands(d, [39, 0, pack(0,family)], 0, mut g.commands), "CreateCommandPool")?
     g.compact = g.compact && cfg.predictor
-    g.context = context
     g.slots = slots
     if cfg.layers.contains(.Delta) && delta_rows(cfg.delta)%16 != 0 { g.tiles = false }
     let kv = kv_offset(cfg.hidden, cfg.full) + context*cache_width(cfg.full)*slots
+    if g.pages.address_fn == 0 && (kv_offset(cfg.hidden, cfg.full)+context*cache_width(cfg.full))*4 > g.max_range {
+        fail bad_model("This context requires Vulkan buffer device addresses. Reduce --context on this device.")
+    }
     let cache = if cfg.layers.contains(.Delta) {
         let delta = delta_layout(cfg.hidden, cfg.delta)
         delta.history + (delta.size-delta.history)*slots
     } else { 0 }
-    g.grouped = slots > 1 && std.num.max(kv, cache)*4 <= g.max_range
+    let paged = g.pages.address_fn != 0
+    g.grouped = slots > 1 && (paged || kv*4 <= g.max_range) && cache*4 <= g.max_range
+    g.group_context = context
     let widest = std.num.max(cfg.intermediate, std.num.max(cfg.hidden*2, std.num.max(full_width(cfg.full), delta_width(cfg.delta))))
     let work = std.num.max(full_scratch(cfg.full), std.num.max(GPU_BATCH*delta_rows(cfg.delta), 2*GPU_BATCH*cfg.intermediate))
     g.input_bytes = 4*std.num.max(GPU_BATCH*widest*3/2, 4*sampling_scratch(cfg.vocab))
@@ -221,13 +231,19 @@ priv fn open_gpu(mut g: Device, cfg: Decoder, context: u64, slots: u64) needs { 
         // It must start past the last input word read by every up tile.
         g.fused_swiglu = cfg.intermediate >= cfg.hidden*3/2
         let groups = if g.grouped { 4 } else { 1 }
-        let scratch = 4*(GPU_BATCH*full_width(f)/2 + flash_stride(context, f)*groups)
+        // A solo prefill can use the whole flash workspace. Split it four
+        // ways for short prompts, including cache hits with a long prefix.
+        let span = if paged && g.grouped { (context+3)/4 } else { context }
+        let scratch = 4*(GPU_BATCH*full_width(f)/2 + flash_stride(span, f)*groups)
         g.flash = f.index.budget == 0 && (f.dim == 128 || f.dim == 256) && scratch <= g.max_range
         let d = cfg.delta
         let panels = 4*(GPU_BATCH*delta_width(d) + GPU_BATCH/16*d.values*DELTA_PANEL)
         g.block_delta = cfg.layers.contains(.Delta) && d.key_dim == 128 && d.value_dim == 128 &&
             d.values%2 == 0 && panels <= g.max_range
-        if g.flash { g.input_bytes = std.num.max(g.input_bytes, scratch) }
+        if g.flash {
+            g.group_context = span
+            g.input_bytes = std.num.max(g.input_bytes, scratch)
+        }
         if g.block_delta { g.input_bytes = std.num.max(g.input_bytes, panels) }
     }
     g.output_bytes = 4*std.num.max(std.num.max(GPU_BATCH*cfg.hidden, work), 8*cfg.vocab)
@@ -277,6 +293,10 @@ priv fn bind_storage(mut g: Device, size: u64, data: [u8]) -> u64 needs { Vk, st
     let w = allocate_buffer(g, size, 34, [7, 1, 6])?
     g.buffers.push(w)
     if !data.is_empty() { upload_weights(g, w, data)? }
+    storage_set(g, w, size)?
+}
+
+priv fn storage_set(g: Device, w: Allocation, size: u64) -> u64 needs { Vk, std.Unsafe } fails { ModelError } {
     let set: u64 = 0
     let p = g.scratch
     vk_ok(Vk.set(g.device, [34, 0, g.descriptors, 1, record(p, [g.layout])], mut set), "AllocateDescriptorSets")?

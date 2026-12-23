@@ -54,24 +54,28 @@ test "Vulkan shader generation" {
         verify_shader("gate_pack", delta_gate_shader(2560, d, 1.0e-6, true))?
         let f = FullSpec { heads: 16, kv_heads: 4, dim: 256, rotary: 64, theta: 1.0e7, gated: true }
         verify_shader("fragments", fragment_probe_shader())?
-        verify_shader("flash_q", rotary_kernel(2560, f, 1.0e-6, false, true))?
-        verify_shader("flash_kv", flash_kv_shader(2560, f, 8192))?
+        verify_shader("flash_q", rotary_kernel(2560, f, 1.0e-6, false, true, false))?
+        verify_shader("flash_kv", flash_kv_shader(2560, f, 8192, false))?
+        verify_shader("paged_key", rotary_kernel(2560, f, 1.0e-6, true, false, true))?
+        verify_shader("paged_flash_kv", flash_kv_shader(2560, f, 262144, true))?
+        verify_shader("paged_attention", attention_kernel(2560, f, PARTS, 1, false, true))?
         verify_shader("flash", flash_shader(f, 8192))?
         verify_shader("flash_out", flash_out_shader(f))?
         let plain = FullSpec { heads: 16, kv_heads: 8, dim: 128, rotary: 128, theta: 1.0e6, gated: false }
-        verify_shader("flash_q_plain", rotary_kernel(1024, plain, 1.0e-6, false, true))?
-        verify_shader("flash_kv_plain", flash_kv_shader(1024, plain, 1025))?
+        verify_shader("flash_q_plain", rotary_kernel(1024, plain, 1.0e-6, false, true, false))?
+        verify_shader("flash_kv_plain", flash_kv_shader(1024, plain, 1025, false))?
         verify_shader("flash_plain", flash_shader(plain, 1025))?
         verify_shader("flash_out_plain", flash_out_shader(plain))?
         verify_shader("key", rotary_shader(2560, f, 1.0e-6, true))?
         verify_shader("query", rotary_shader(2560, f, 1.0e-6, false))?
         verify_shader("attention", attention_shader(2560, f))?
         verify_shader("merge", merge_shader(f, PARTS))?
-        verify_shader("grouped_attention", attention_kernel(2560, f, PREFILL_PARTS, 4, true))?
-        verify_shader("grouped_fallback", attention_kernel(2560, f, PREFILL_PARTS, 2, false))?
+        verify_shader("grouped_attention", attention_kernel(2560, f, PREFILL_PARTS, 4, true, false))?
+        verify_shader("grouped_fallback", attention_kernel(2560, f, PREFILL_PARTS, 2, false, false))?
         let narrow = FullSpec { heads: 8, kv_heads: 2, dim: 64, rotary: 64, theta: 1.0e6, gated: false }
         verify_shader("scalar_key", rotary_shader(512, narrow, 1.0e-6, true))?
         verify_shader("scalar_attention", attention_shader(512, narrow))?
+        verify_shader("paged_scalar", attention_kernel(512, narrow, PARTS, 1, false, true))?
         verify_shader("grouped_merge", merge_shader(f, PREFILL_PARTS))?
         verify_shader("argmax", candidates_shader(248320, 1, 0, 0, true))?
         verify_shader("topk", candidates_shader(248320, TOP_K, 0, 0, true))?
@@ -90,4 +94,17 @@ test "SPIR-V header and instruction lengths" {
         at += len.to_u64()
     }
     assert at == words.len()
+}
+
+test "Vulkan KV pages and flash scratch cover partial final tiles" {
+    assert page_count(0) == 0
+    assert page_count(KV_PAGE) == 1
+    assert page_count(KV_PAGE+1) == 2
+    assert page_count(262144) == 64
+    assert page_count(1048576) == 256
+    let f = FullSpec { heads: 16, kv_heads: 4, dim: 256, rotary: 64, theta: 1.0e7, gated: true }
+    assert flash_warps(f) == 4
+    for context in [8193u64, 40960, 262144] {
+        assert 4*flash_stride((context+3)/4, f) >= flash_stride(context, f)
+    }
 }

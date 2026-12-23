@@ -52,7 +52,9 @@ test "piped chat preserves pasted lines, command literals and the last line at E
 }
 
 test "chat streams complete Unicode text without HTTP framing or duplicate output on finish" {
-    let g = generation(Options { format: .Text }, 3, 0)
+    let opts = Options { format: .Text }
+    assert fit_context(mut opts, 3, 40960)
+    let g = generation(opts, 3, 0)
     let bytes = std.bytes.of_str("☀\n")
     let out = std.bytes.Bytes.new()
     append_text(mut g, bytes.view_of()[0..1], false, mut out)

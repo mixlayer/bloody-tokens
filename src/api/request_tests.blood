@@ -18,9 +18,21 @@ test "reject malformed or unsupported requests" {
     for body in cases { assert (try parse_request("Qwen/Qwen3.5-4B", body)).is_err() }
 }
 
-test "context clamps the default budget and respects explicit limits" {
+test "an omitted or null output budget uses all remaining context" {
     let (o, _) = parse_request("Qwen/Qwen3.5-4B", r#"{"input":"hi"}"#)?
-    assert fit_context(mut o, 490, 512) && o.max_output_tokens == 22
+    assert fit_context(mut o, 1000, 262144) && o.max_output_tokens == 261144
+    let chat = Options { format: .Text }
+    assert fit_context(mut chat, 490, 512) && chat.max_output_tokens == 22
+    let (empty, _) = parse_request("Qwen/Qwen3.5-4B", r#"{"input":"hi","max_output_tokens":null}"#)?
+    assert fit_context(mut empty, 4096, 8192) && empty.max_output_tokens == 4096
+    assert !fit_context(mut empty, 8192, 8192)
+}
+
+test "explicit output limits must fit the selected checkpoint and prompt" {
+    assert (try parse_request("Qwen", r#"{"input":"hi","max_output_tokens":0}"#)).is_err()
+    let (large, _) = parse_request("Qwen", r#"{"input":"hi","max_output_tokens":300000}"#)?
+    assert fit_context(mut large, 9000, 1048576) && large.max_output_tokens == 300000
+    assert !fit_context(mut large, 9000, 262144)
     let (limited, _) = parse_request("Qwen/Qwen3.5-4B", r#"{"input":"hi","max_output_tokens":24}"#)?
     assert !fit_context(mut limited, 490, 512)
     assert fit_context(mut limited, 488, 512)

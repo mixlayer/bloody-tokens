@@ -2,7 +2,7 @@ namespace bloody_tokens
 
 priv fn prefix_job(n: u64, id: u64) -> Job {
     Job { prompt: Vec.filled<u64>(n+8, id), prefix: PrefixPlan { end: n },
-        generation: generation(Options {}, n+8, 1), cache: Cursor {}, seed: 0, speculate: true }
+        generation: generation(Options { max_output_tokens: 8 }, n+8, 1), cache: Cursor {}, seed: 0, speculate: true }
 }
 
 priv fn seed_prefix(mut pool: Requests, slot: u64, n: u64, id: u64, predicted: bool) {

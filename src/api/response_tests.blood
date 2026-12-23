@@ -20,7 +20,9 @@ test "non-streaming response reports the limit and actual token usage" {
 }
 
 test "SSE joins split UTF-8 and escapes embedded newlines" {
-    let g = generation(Options { format: .Events }, 36, 100)
+    let opts = Options { format: .Events }
+    assert fit_context(mut opts, 36, 262144)
+    let g = generation(opts, 36, 100)
     g.cache = InputDetails { cached_tokens: 16 }
     let out = std.bytes.Bytes.new()
     start_events(mut g, mut out)
@@ -39,6 +41,7 @@ test "SSE joins split UTF-8 and escapes embedded newlines" {
         if index == 4 { assert data.get("delta")?.as_str() == .Some(g.text.clone()) }
         if index == 8 {
             assert data.get("type")?.as_str() == .Some("response.completed")
+            assert data.get("response")?.get("max_output_tokens")?.as_u64() == .Some(262108)
             let details = data.get("response")?.get("usage")?.get("input_tokens_details")?
             assert details.get("cached_tokens")?.as_u64() == .Some(16)
             assert details.get("cache_write_tokens")?.as_u64() == .Some(0)
@@ -60,7 +63,7 @@ test "verified decoding emits only the matching prefix and the correction" {
         specials: [], singles: [], merges: Map.new<u64, Merge>(),
     }
     let job = Job { prompt: [0], pos: 5, cache: Cursor { bank: 3 }, seed: 0, speculate: true,
-        drafts: [0, 1, 2], drafted: 3, generation: generation(Options {}, 1, 1) }
+        drafts: [0, 1, 2], drafted: 3, generation: generation(Options { max_output_tokens: 10 }, 1, 1) }
     let out = std.bytes.Bytes.new()
     assert accept(tok, mut job, [0, 2, 1, 1], true, mut out)
     assert job.generation.text == "ac" && job.generation.count == 2
@@ -69,7 +72,7 @@ test "verified decoding emits only the matching prefix and the correction" {
 
 test "scheduler skips pending responses and separates sampling modes" {
     let job = Job { prompt: [1, 2], cache: Cursor {}, seed: 0, speculate: false,
-        generation: generation(Options { temperature: 0.8 }, 2, 1) }
+        generation: generation(Options { temperature: 0.8, max_output_tokens: 10 }, 2, 1) }
     assert batchable(job, 8, true, false, true)
     assert !batchable(job, 1, true, false, true)
     assert !batchable(job, 8, true, false, false)

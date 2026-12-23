@@ -7,8 +7,8 @@ priv struct Options {
     model: str = "",
     instructions: Option<str> = .None,
     format: OutputFormat = .Json,
-    max_output_tokens: u64 = 512,
-    explicit_limit: bool = false,
+    // Resolve omitted limits after tokenizing the complete chat template.
+    max_output_tokens: u64 = 0,
     temperature: f64 = 0.0,
     top_p: f64 = 1.0,
 }
@@ -94,11 +94,10 @@ priv fn parse_request(id: str, body: [u8]) -> (Options, Vec<Turn>) fails { Inval
         let .Some(b) = stream.as_bool() else { fail invalid("stream", "Expected a boolean.") }
         if b { opts.format = .Events }
     }
-    if v.get_view("max_output_tokens") is .Some(n) {
+    if v.get_view("max_output_tokens") is .Some(n) && !n.is_null() {
         let limit = n.as_u64() ?? 0
-        if limit == 0 || limit > 262144 { fail invalid("max_output_tokens", "Expected a positive integer up to 262144.") }
+        if limit == 0 { fail invalid("max_output_tokens", "Expected a positive integer.") }
         opts.max_output_tokens = limit
-        opts.explicit_limit = true
     }
     if v.get_view("temperature") is .Some(t) {
         opts.temperature = t.as_f64() ?? -1.0
@@ -140,8 +139,6 @@ priv fn parse_request(id: str, body: [u8]) -> (Options, Vec<Turn>) fails { Inval
 
 priv fn fit_context(mut opts: Options, input: u64, context: u64) -> bool {
     if input >= context { return false }
-    if opts.max_output_tokens <= context - input { return true }
-    if opts.explicit_limit { return false }
-    opts.max_output_tokens = context - input
-    true
+    if opts.max_output_tokens == 0 { opts.max_output_tokens = context - input }
+    opts.max_output_tokens <= context - input
 }

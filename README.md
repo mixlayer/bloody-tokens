@@ -31,7 +31,7 @@ Run `./bloody-tokens` to chat on the GPU. It loads the model locally and opens n
 | `/help` | Show the chat commands |
 | `/quit`, `/exit` or Ctrl+D | Quit |
 
-Each turn includes the conversation history in the prompt. Chat automatically [reuses matching prompt tokens](#prompt-reuse) across turns. `/clear` and `/reset` discard both the history and its checkpoint. The reply limit is 512 tokens or the remaining context, whichever is smaller. If a message leaves no room for a reply, chat keeps the previous history and asks you to shorten it or clear the conversation.
+Each turn includes the conversation history in the prompt. Chat automatically [reuses matching prompt tokens](#prompt-reuse) across turns. `/clear` and `/reset` discard both the history and its checkpoint. A reply can use the rest of the configured context window. If a message leaves no room for a reply, chat keeps the previous history and asks you to shorten it or clear the conversation.
 
 After each reply, the dim footer shows output count, decode speed and how many input tokens came from the prefix cache. For example, `└ 128 tok / 59.5 tok/s · 512/548 input tokens cached` means Blood processed 36 new prompt tokens. The rate excludes the first token and prompt processing. For a one-token reply it uses the full turn time. Set `NO_COLOR=1` to disable dimming. Redirected standard error gets the same stats in plain text.
 
@@ -95,7 +95,7 @@ For server-sent events, use `curl -N` and set `"stream":true`. In an OpenAI SDK,
 
 This implements the stateless text subset of Responses. Send `input` as a string or an array of messages. Put system and developer messages first. User and assistant content can be plain strings or arrays of `input_text` and `output_text` parts. Use `instructions` for a system instruction. Include the conversation history on each call.
 
-The default is greedy decoding with thinking disabled. Positive `temperature` enables sampling with the top 20 tokens and optional `top_p`. The output limit defaults to 512 tokens or the remaining context, whichever is smaller. An explicit limit that exceeds the remaining context returns HTTP 400. Reaching the output limit produces an `incomplete` response with usage and reason `max_output_tokens`.
+The default is greedy decoding with thinking disabled. Positive `temperature` enables sampling with the top 20 tokens and optional `top_p`. Omit `max_output_tokens` or send `null` to let the model generate until it stops or fills the context. The response reports the available output budget in `max_output_tokens`. Cached input still counts toward the window. An explicit limit that exceeds the remaining context returns HTTP 400. Reaching the output limit produces an `incomplete` response with usage and reason `max_output_tokens`.
 
 Images, audio, tools, structured output, reasoning mode, background requests and stored responses are outside this API subset. The HTTP request body limit is 1 MiB.
 

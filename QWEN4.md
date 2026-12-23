@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B text inference
 
-Run the official [Qwen/Qwen4-35B-A3B checkpoint](https://huggingface.co/Qwen/Qwen4-35B-A3B/tree/c93e56b88723044caa5fb44d752795e41f7a0cc8) in terminal chat or through the local OpenAI Responses endpoint. Qwen3.5-4B remains the default. Use the [project prerequisites](README.md#start) and run from the project root.
+Run the official [Qwen/Qwen4-35B-A3B checkpoint](https://huggingface.co/Qwen/Qwen4-35B-A3B/tree/c93e56b88723044caa5fb44d752795e41f7a0cc8) in terminal chat or through the local OpenAI Responses endpoint. Qwen3.5-4B remains the default. Use the [project prerequisites](README.md#quick-start) and run from the project root.
 
 Place the checkpoint in `models/Qwen4-35B-A3B/` or pass its existing directory to `--model`. The 33 original safetensors shards occupy 105.8 GiB.
 
@@ -27,7 +27,7 @@ curl -sS http://127.0.0.1:8080/v1/responses \
   -d '{"model":"Qwen/Qwen4-35B-A3B","input":"What is 17+24? Give only the number.","max_output_tokens":8}'
 ```
 
-The same [text request format](README.md#serve-the-responses-api) works for multi-turn conversations. The [Qwen4 chat encoding](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/c93e56b88723044caa5fb44d752795e41f7a0cc8/encoding_qwen4.py) uses reasoning effort off. Blood reads the official `tokenizer-compat` vocabulary and merges, then encodes message content separately from protocol delimiters. Literal control strings inside a message remain ordinary text. No checkpoint code is executed.
+The same [text request format](README.md#responses-api-server) works for multi-turn conversations. The [Qwen4 chat encoding](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/c93e56b88723044caa5fb44d752795e41f7a0cc8/encoding_qwen4.py) uses reasoning effort off. Blood reads the official `tokenizer-compat` vocabulary and merges, then encodes message content separately from protocol delimiters. Literal control strings inside a message remain ordinary text. No checkpoint code is executed.
 
 ## Execution
 

@@ -33,10 +33,10 @@ priv fn supports_tiles(g: Device, physical: u64) -> bool needs { Vk, VkExtension
 
 priv fn create_compute_device(mut g: Device, physical: u64, family: u64) needs { Vk, VkExtension, std.Unsafe } fails { ModelError } {
     let p = g.scratch
-    let tiles = supports_tiles(g, physical)
+    g.tiles = g.tiles && supports_tiles(g, physical)
     let priority = record(p+64, [0x3f800000])
     let queue = record(p, [2, 0, pack(0, family), 1, priority])
-    if tiles {
+    if g.tiles {
         let bf = record(p+128, [1000141000, 0, 1, 1])
         let coop = record(p+160, [1000506000, bf, 1])
         let memory = record(p+192, [1000211000, coop, 1, 0])
@@ -45,9 +45,28 @@ priv fn create_compute_device(mut g: Device, physical: u64, family: u64) needs {
         let name3 = c"VK_KHR_vulkan_memory_model"
         let names = record(p+224, [name1.as_ptr(), name2.as_ptr(), name3.as_ptr()])
         if Vk.device(physical, [3, memory, pack(0, 1), queue, 0, 0, 3, names, 0], 0, mut g.device) == 0 {
-            g.tiles = true
             return
         }
+        g.tiles = false
     }
     vk_ok(Vk.device(physical, [3, 0, pack(0, 1), queue, 0, 0, 0, 0, 0], 0, mut g.device), "CreateDevice")?
+}
+
+priv fn supports_fragments(mut g: Device) -> bool needs { Vk, std.Unsafe } fails { ModelError } {
+    let input = std.ffi.MutPtr.from_raw<u32>(g.input.ptr)
+    for i in 0..128 {
+        let lo = (2*i).to_f32().to_bits() >> 16
+        let hi = (2*i+1).to_f32().to_bits()
+        input.write_at(i, lo|hi)
+    }
+    for i in 0..256 { input.write_at(i+128, i.to_f32().to_bits()) }
+    let set = bind_storage(mut g, 16, [])?
+    install(mut g, "fragments", fragment_probe_shader())?
+    let cmd = begin_commands(g)?
+    defer Vk.free_command(g.device, g.commands, 1, [cmd])
+    dispatch(g, cmd, "fragments", set, 1, 1)?
+    if !submit(g, end_commands(cmd)?) { fail bad_model("Vulkan matrix layout probe failed") }
+    let out = std.ffi.MutPtr.from_raw<u32>(g.output.ptr)
+    for i in 0..32 { if out.read_at(i) != 1 { return false } }
+    true
 }

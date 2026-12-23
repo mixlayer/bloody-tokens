@@ -116,6 +116,9 @@ priv fn check_loaded(net: Network, tok: Tokenizer, cfg: Decoder, prompt: Vec<u64
         let h = cfg.hidden
         assert choose(net, batch.view_of()[0..h], net.norm, Sampling {})[0] == ref.next[0]
         assert choose(net, batch.view_of()[last*h..(last+1)*h], net.norm, Sampling {})[0] == ref.next[last]
+        if n == GPU_BATCH && Backend.group_size() > 1 && net.predictor is .Some(p) {
+            check_predictor_cache(net, p, batch, prompt)
+        }
         n *= 2
     }
     if Backend.group_size() > 1 { check_gpu_sequences(net, tok, prompt, ref) }
@@ -129,9 +132,71 @@ priv fn check_loaded(net: Network, tok: Tokenizer, cfg: Decoder, prompt: Vec<u64
     std.sys.Stdio.eprintln("Verified ${cfg.id} tokenizer, ${prompt.len()} next-token predictions, logit, seeded sampling and generation")
 }
 
+// Compare a cache-only pass with the complete prediction layer. Their
+// next hidden states exercise every KV row, including varied token IDs.
+priv fn check_predictor_cache(net: Network, p: Predictor, hidden: [f32], prompt: [u64]) needs { Backend } {
+    let ids: Vec<u64> = []
+    for i in 0..GPU_BATCH { ids.push(prompt[i%prompt.len()]) }
+    if !Backend.prime_predictor(net.config, net.embed, p, 1, 0, hidden, ids) { return }
+    let full = Cursor { slot: 2 }
+    let cached = Cursor { slot: 1 }
+    let _ = predict_hidden(net, p, mut full, 0, hidden, ids)
+    let x = hidden[0..net.config.hidden]
+    let expected = predict_hidden(net, p, mut full, GPU_BATCH, x, [prompt[0]])
+    let actual = predict_hidden(net, p, mut cached, GPU_BATCH, x, [prompt[0]])
+    assert !Backend.failed()
+    assert dot(expected, actual) > 0.9999 * (dot(expected, expected)*dot(actual, actual)).sqrt()
+}
+
+// Compare every output across different GEMM tile shapes. The solo pass
+// uses 576 rows. Both split passes use 384, with the second resuming in
+// a ragged batch. The next step also checks persistent state.
+priv fn check_chunked_prefill(net: Network, prompt: [u64]) needs { Backend } {
+    let ids: Vec<u64> = []
+    for i in 0..513 { ids.push(prompt[i%prompt.len()]) }
+    let solo = Cursor {}
+    let expected = forward(net, mut solo, 0, ids, false)
+    let next = forward(net, mut solo, 513, [prompt[0]], false)
+    let split = Cursor { slot: 1, bank: 2 }
+    let first = forward(net, mut split, 0, ids.view_of()[0..352], false)
+    let width = Backend.group_width(161)
+    let group = Cursor { group: [
+        Sequence { slot: 2, count: 3 },
+        Sequence { slot: 1, bank: 2, pos: 352, count: 161 },
+    ] }
+    let packed = Vec.filled<u64>(2*width, prompt[1])
+    for i in 0..3 { packed[i] = ids[i] }
+    for i in 0..161 { packed[width+i] = ids[352+i] }
+    let batch = forward(net, mut group, 0, packed, false)
+    let resumed = forward(net, mut split, 513, [prompt[0]], false)
+    assert !Backend.failed()
+    let h = net.config.hidden
+    for i in 0..352*h { assert first[i] == expected[i] }
+    // The other slot only has three live rows in its first 16-row tile.
+    for i in 0..3*h { assert batch[i] == expected[i] }
+    for i in 0..161*h { assert batch[width*h+i] == expected[352*h+i] }
+    for i in 0..h { assert resumed[i] == next[i] }
+
+    // Compare against the FP32 attention and sequential recurrence on
+    // 64-row chunks, including a final one-row chunk and its successor.
+    let small_chunks = Cursor { slot: 3 }
+    let pos: u64 = 0
+    while pos < ids.len() {
+        let end = std.num.min(pos+64, ids.len())
+        let reference = forward(net, mut small_chunks, pos, ids.view_of()[pos..end], false)
+        let actual = expected.view_of()[pos*h..end*h]
+        assert dot(actual, reference) > 0.995 * (dot(actual, actual)*dot(reference, reference)).sqrt()
+        pos = end
+    }
+    let after = forward(net, mut small_chunks, ids.len(), [prompt[0]], false)
+    assert dot(after, next) > 0.995 * (dot(after, after)*dot(next, next)).sqrt()
+    assert !Backend.failed()
+}
+
 // The same slot can move between solo and batched execution at every
 // step. A padded solo pass must ignore metadata from the previous group.
 priv fn check_gpu_sequences(net: Network, tok: Tokenizer, prompt: [u64], ref: Reference) needs { Backend } {
+    if Backend.prefill_size() >= 513 && net.config.experts.count == 0 { check_chunked_prefill(net, prompt) }
     let options: Vec<Sampling> = []
     for i in 0..4 { options.push(Sampling { temperature: 1.0, top_p: 0.25+i.to_f32()*0.25, seed: 145, step: i.to_u32() }) }
     let selected = choose_rows(net, zeros(4*net.config.hidden), net.norm, options)
@@ -197,9 +262,9 @@ test "official checkpoint inference" {
             if device == "gpu" {
                 provide { std.Unsafe } {
                     provide { Vk, VkExtension } {
-                        let gpu = Device {}
-                        open_gpu(mut gpu, cfg, GPU_BATCH, 4)?
-                        if std.sys.Env.var("QWEN_TEST_FALLBACK").is_some() { gpu.tiles = false }
+                        let optional = !std.sys.Env.var("QWEN_TEST_FALLBACK").is_some()
+                        let gpu = Device { tiles: optional, shuffle: optional }
+                        open_gpu(mut gpu, cfg, GPU_BATCH+1, 4)?
                         provide { Nvidia(move gpu) } {
                             defer Backend.close()
                             check_checkpoint(dir, cfg, turns, expected)?

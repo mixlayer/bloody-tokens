@@ -72,7 +72,8 @@ priv fn advance_group(net: Network, tok: Tokenizer, mut jobs: [Job], prefill: bo
     let width: u64 = if verify { 2 } else { 1 }
     if prefill {
         width = 4
-        for j in jobs { while width < j.prompt.len()-j.pos { width *= 2 } }
+        for j in jobs { width = std.num.max(width, j.prompt.len()-j.pos) }
+        width = Backend.group_width(width)
     }
     let ids = Vec.filled<u64>(size*width, 0)
     let options = Vec.filled<Sampling>(size, options_for(jobs[0]))

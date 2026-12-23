@@ -5,7 +5,7 @@ priv enum MatrixRole { Embedding, Shared, Head, Linear, Mix, Control }
 
 priv struct Commands {
     verify: u64 = 0,
-    by_batch: [u64; 11] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    by_batch: Vec<u64> = [],
 }
 
 priv struct Matrix {
@@ -49,6 +49,7 @@ priv struct Sampling {
 // independent cursor, including the speculative checkpoint for its slot.
 priv service Backend {
     fn group_size() -> u64;
+    fn group_width(tokens: u64) -> u64;
     fn prefill_size() -> u64;
     fn failed() -> bool;
     fn close();
@@ -56,6 +57,7 @@ priv service Backend {
     fn prepare_experts(mut m: Matrix, data: [u8]) fails { ModelError };
     fn bind_block(cfg: Decoder, mut block: Block) fails { ModelError };
     fn compile(cfg: Decoder, mut stack: Stack) fails { ModelError };
+    fn prime_predictor(cfg: Decoder, embed: Matrix, p: Predictor, slot: u64, pos: u64, hidden: [f32], next: [u64]) -> bool;
     fn mul(m: Matrix, x: [f32]) -> Vec<f32>;
     fn run_stack(cfg: Decoder, stack: Stack, files: [std.ReadMap], features: [f32], mut state: Cursor, pos: u64, mut x: [f32], verify: bool);
     fn select(head: Matrix, x: [f32], sampling: [Sampling]) -> Vec<u64>;

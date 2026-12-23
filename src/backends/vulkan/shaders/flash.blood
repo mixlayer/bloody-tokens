@@ -1,0 +1,156 @@
+namespace bloody_tokens
+
+// Scratch is shared between layers. Q occupies the first part of INPUT.
+// K and V are copied from the FP32 decode cache, one sequence at a time
+// in memory, with 16 rows of 16 BF16 elements per contiguous tile.
+priv fn flash_stride(context: u64, f: FullSpec) -> u64 { (context+15)/16*16*full_kv(f) }
+
+priv fn flash_keys(mut s: Spirv, f: FullSpec, context: u64, seq: u32, group: u32) -> u32 {
+    let base = s.index(seq, flash_stride(context, f), s.u(GPU_BATCH*full_width(f)/2))
+    s.index(group, 16*f.dim, base)
+}
+
+// One lane supplies four channels, i.e. two consecutive packed words.
+priv fn flash_column(mut s: Spirv) -> u32 {
+    s.index(s.quot(s.lane, s.u(4)), 128, s.times(s.rem(s.lane, s.u(4)), s.u(2)))
+}
+
+priv fn flash_kv_shader(hidden: u64, f: FullSpec, context: u64) -> Vec<u32> {
+    let s = storage_shader(ShaderOptions { vector_buffer: STATE })
+    let d = f.dim
+    let index = s.quot(s.y, s.u(f.kv_heads))
+    let group = s.rem(s.y, s.u(f.kv_heads))
+    let seq = s.sequence(index)
+    let count = s.plus(seq.pos, seq.count)
+    let rows = s.value(199, 3, [s.offset(count, 15), s.u(0xfffffff0)])
+    let state = cache_base(mut s, hidden, f, seq.slot)
+    let src = s.index(group, 2*d, s.plus(state, s.times(s.lane, s.u(4))))
+    let base = flash_keys(mut s, f, context, index, group)
+    let col = flash_column(mut s)
+    let lp = s.begin_loop(s.x, rows)
+    let row = s.rem(lp.index, s.u(16))
+    let tile = s.index(s.quot(lp.index, s.u(16)), 16*full_kv(f), base)
+    let dest = s.plus(tile, s.index(row, 8, col))
+    // Don't fetch outside the last context row. Zero the tail so that
+    // stale cache entries cannot contribute even through 0 * NaN.
+    let live = s.lt(lp.index, count)
+    let at = s.quot(s.index(s.pick(live, lp.index, s.u(0)), 2*full_kv(f), src), s.u(4))
+    for j in 0..(2*d/128) {
+        let v = s.read4(STATE, s.offset(at, j*32))
+        for i in 0..2 {
+            let x = s.value(81, 4, [v, (2*i).to_u32()])
+            let y = s.value(81, 4, [v, (2*i+1).to_u32()])
+            s.write(INPUT, s.offset(dest, j*1024+i), s.pickf(live, pack_bf16(mut s, x, y), s.f(0.0)))
+        }
+    }
+    s.end_loop(lp, GPU_BATCH)
+    finish_shader(mut s)
+}
+
+// Each subgroup streams 16-key tiles for 16 consecutive queries. Keep
+// scores, online softmax statistics and the value accumulators in registers.
+// Neighbouring subgroups use adjacent heads, sharing K and V in the cache.
+priv fn flash_shader(f: FullSpec, context: u64) -> Vec<u32> {
+    let s = storage_shader(ShaderOptions { tiles: true, shuffle: true })
+    let d = f.dim
+    let row = s.times(s.y, s.u(16))
+    let stride = s.param(1)
+    let seq_id = s.quot(row, stride)
+    let seq = s.sequence(seq_id)
+    let start = s.rem(row, stride)
+    let active = s.when(s.lt(start, seq.count))
+    let end = s.offset(start, 16)
+    let count = s.plus(seq.pos, s.pick(s.lt(end, seq.count), end, seq.count))
+    let group = s.quot(s.x, s.u(f.heads/f.kv_heads))
+    let base = flash_keys(mut s, f, context, seq_id, group)
+    let query = s.index(row, full_width(f)/2, s.times(s.x, s.u(8*d)))
+    let q: Vec<u32> = []
+    let acc: Vec<u32> = []
+    for j in 0..d/16 {
+        let ptr = s.value(65, 8, [INPUT, 23, s.offset(query, j*128)])
+        q.push(s.value(4457, 31, [ptr, 23, s.u(8)]))
+        acc.push(s.local(33, 36))
+    }
+    let neg = s.f(-1.0e30)
+    let zero = s.f(0.0)
+    let peaks = [s.local(4, neg), s.local(4, neg)]
+    let masses = [s.local(4, zero), s.local(4, zero)]
+    let limit = s.offset(s.plus(s.plus(seq.pos, start), s.quot(s.lane, s.u(4))), 1)
+    let column = s.times(s.rem(s.lane, s.u(4)), s.u(2))
+    let scale_log = s.f(1.4426950408889634/d.to_f32().sqrt())
+    let lp = s.begin_loop(s.u(0), count)
+    let kv = s.index(lp.index, full_kv(f), base)
+    let scores: u32 = 36
+    for j in 0..d/16 {
+        let ptr = s.value(65, 8, [INPUT, 23, s.offset(kv, j*128)])
+        let k = s.value(4457, 32, [ptr, 24, s.u(8)])
+        scores = s.value(4459, 33, [q[j], k, scores])
+    }
+    let alpha: Vec<u32> = []
+    let p: u32 = 59
+    for r in 0..2 {
+        let stop = s.offset(limit, r*8)
+        let x: Vec<u32> = []
+        let old = s.getf(peaks[r])
+        let peak = old
+        for i in 0..4 {
+            let key = s.offset(s.plus(lp.index, column), i/2*8+i%2)
+            let dot = s.value(81, 4, [scores, (r*4+i).to_u32()])
+            let value = s.pickf(s.lt(key, stop), dot, neg)
+            peak = s.maxf(peak, value)
+            x.push(value)
+        }
+        for mask in [1u64, 2] {
+            peak = s.maxf(peak, s.value(346, 4, [SCOPE_SUBGROUP, peak, s.u(mask)]))
+        }
+        let decay = s.math(29, s.mul(s.sub(old, peak), scale_log))
+        alpha.push(decay)
+        s.put(peaks[r], peak)
+        let mass = zero
+        for i in 0..4 {
+            let prob = s.math(29, s.mul(s.sub(x[i], peak), scale_log))
+            p = s.value(82, 31, [s.value(115, 28, [prob]), p, (r*4+i).to_u32()])
+            mass = s.add(mass, prob)
+        }
+        s.put(masses[r], s.add(s.mul(s.getf(masses[r]), decay), mass))
+    }
+    let scale = fragment_scale(mut s, alpha[0], alpha[1])
+    for j in 0..d/16 {
+        let ptr = s.value(65, 8, [INPUT, 23, s.offset(kv, 8*d+j*128)])
+        let v = s.value(4457, 32, [ptr, 23, s.u(8)])
+        let prev = s.value(133, 33, [s.value(61, 33, [acc[j]]), scale])
+        s.put(acc[j], s.value(4459, 33, [p, v, prev]))
+    }
+    s.end_loop(lp, 16)
+    // Each lane maintained its own contribution to the row sum. The
+    // peak was shared, so only the final normalization needs a reduction.
+    let a = s.divide(s.f(1.0), s.shuffle_sum(s.getf(masses[0]), 4))
+    let b = s.divide(s.f(1.0), s.shuffle_sum(s.getf(masses[1]), 4))
+    let norm = fragment_scale(mut s, a, b)
+    let dest = s.index(row, full_width(f), s.index(s.x, d, s.u(partial_offset(f))))
+    for j in 0..d/16 {
+        let result = s.value(133, 33, [s.value(61, 33, [acc[j]]), norm])
+        let out = s.value(65, 8, [OUTPUT, 23, s.offset(dest, j*16)])
+        s.emit(4458, [out, result, 23, s.u(full_width(f))])
+    }
+    s.join(active)
+    finish_shader(mut s)
+}
+
+// Undo the vector ordering used by the FP32 decode cache while
+// applying the optional output gate.
+priv fn flash_out_shader(f: FullSpec) -> Vec<u32> {
+    let s = compute_shader()
+    let d = f.dim
+    let idx = s.index(s.y, f.heads, s.x)
+    let base = s.index(idx, d, s.u(partial_offset(f)))
+    let gate = s.index(s.y, full_rows(f), s.index(s.x, full_stride(f), s.lane))
+    let dst = s.index(idx, d, s.lane)
+    for j in 0..d/32 {
+        let at = s.index(s.lane, 4, s.offset(base, j/4*128+j%4))
+        let v = s.read(OUTPUT, at)
+        if f.gated { v = s.mul(v, s.sigmoid(s.read(OUTPUT, s.offset(gate, d+j*32)))) }
+        s.write(INPUT, s.offset(dst, j*32), v)
+    }
+    finish_shader(mut s)
+}

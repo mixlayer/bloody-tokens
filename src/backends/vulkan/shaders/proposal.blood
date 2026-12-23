@@ -30,7 +30,7 @@ priv fn compact_shader(width: u64, rows: u64) -> Vec<u32> {
 }
 
 priv fn proposal_shader(width: u64, rows: u64, n: u64) -> Vec<u32> {
-    let s = storage_shader(false, 16, true)
+    let s = storage_shader(ShaderOptions { warps: 16, vector_buffer: INPUT })
     let row = s.index(s.x, 16, s.value(61, 3, [42]))
     let base = s.index(row, width/4, s.lane)
     let scales = s.index(row, width/128, s.u(rows*width/4))
@@ -41,7 +41,7 @@ priv fn proposal_shader(width: u64, rows: u64, n: u64) -> Vec<u32> {
         let scale = s.read(STATE, s.offset(scales, block))
         for t in 0..n {
             let idx = s.offset(s.lane, t*width/4+block*32)
-            let x = s.value(61, 48, [s.value(65, 52, [INPUT, 23, idx])])
+            let x = s.read4(INPUT, idx)
             let partial = s.value(148, 4, [w, x])
             sum[t] = s.add(sum[t], s.mul(partial, scale))
         }
@@ -50,5 +50,41 @@ priv fn proposal_shader(width: u64, rows: u64, n: u64) -> Vec<u32> {
     let end = s.leader()
     for t in 0..n { s.write(OUTPUT, s.offset(row, t*rows), sum[t]) }
     s.join(end)
+    finish_shader(mut s)
+}
+
+// Two passes fill disjoint halves of the FC input. Look up the confirmed
+// token in the same tiled BF16 matrix used to score the target vocabulary.
+priv fn predictor_norm_shader(width: u64, eps: f32, embed: bool) -> Vec<u32> {
+    let warps: u64 = if embed { 4 } else { 8 }
+    let s = group_shader(false, warps)
+    let warp = s.value(61, 3, [42])
+    let channel = s.index(warp, 32, s.lane)
+    let col = if embed { s.times(channel, s.u(2)) } else { channel }
+    let token = s.uint_at(s.offset(s.x, RESIDUAL))
+    let row = s.index(s.quot(token, s.u(16)), 8*width, s.times(s.rem(token, s.u(16)), s.u(8)))
+    let tile = s.index(s.quot(channel, s.u(8)), 128, s.rem(channel, s.u(8)))
+    let src = if embed { s.plus(row, tile) } else { s.index(s.x, width, channel) }
+    let values: Vec<u32> = []
+    let sum = s.f(0.0)
+    for j in 0..width/(warps*32) {
+        if embed {
+            if j%2 == 0 {
+                let word = s.value(124, 3, [s.read(STATE, s.offset(src, j/2*warps*32*16))])
+                values.push(s.value(124, 4, [s.value(196, 3, [word, s.u(16)])]))
+                values.push(s.value(124, 4, [s.value(199, 3, [word, s.u(0xffff0000)])]))
+            }
+        } else { values.push(s.read(OUTPUT, s.offset(src, j*warps*32))) }
+        sum = s.add(sum, s.mul(values[j], values[j]))
+    }
+    let scale = batch_rms(mut s, sum, warp, warps, width, eps)
+    let half = if embed { 0 } else { width }
+    let weight = s.offset(col, RESIDUAL+GPU_BATCH+half)
+    let dst = s.index(s.x, 2*width, s.offset(col, half))
+    for j in 0..values.len() {
+        let offset = if embed { j/2*2*warps*32+j%2 } else { j*warps*32 }
+        let w = s.read(PARAM, s.offset(weight, offset))
+        s.write(INPUT, s.offset(dst, offset), s.mul(s.mul(values[j], scale), w))
+    }
     finish_shader(mut s)
 }

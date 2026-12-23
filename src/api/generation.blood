@@ -76,7 +76,9 @@ priv fn progress(net: Network, tok: Tokenizer, mut job: Job, mut out: std.bytes.
     if job.pos < job.prompt.len() {
         if job.speculate && net.predictor is .Some(p) {
             let next = job.prompt.view_of()[pos+1..pos+n+1]
-            let _ = predict_hidden(net, p, mut job.predictor, pos, hidden, next)
+            if !Backend.prime_predictor(net.config, net.embed, p, job.predictor.slot, pos, hidden, next) {
+                let _ = predict_hidden(net, p, mut job.predictor, pos, hidden, next)
+            }
         }
         if Backend.failed() { finish(mut job.generation, true, mut out); return .Done }
         return .Wait

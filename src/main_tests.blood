@@ -1,8 +1,7 @@
 namespace bloody_tokens
 
 test "CLI defaults to chat and HTTP requires a port" {
-    let chat = cli.parse<Cli>([])?
-    assert chat.serve.is_none()
+    assert cli.parse<Cli>([])?.serve.is_none()
     assert cli.parse<Cli>(["--device", "cpu"])?.serve.is_none()
     assert cli.parse<Cli>(["--serve", "8080"])?.serve == .Some(8080)
     assert cli.parse<Cli>(["--serve=0"])?.serve == .Some(0)

@@ -13,6 +13,14 @@ priv fn attention_heads(f: FullSpec) -> u64 {
 
 priv fn kv_offset(hidden: u64, f: FullSpec) -> u64 { hidden + 2*f.dim + f.rotary/2 + 2*f.index.dim }
 priv fn cache_width(f: FullSpec) -> u64 { 2*full_kv(f) + f.index.dim }
+
+// Store each lane's four successive components together. Both prefill
+// and decode can then read a whole 128-channel strip in one vector load
+// per lane, without changing the order of the query dot product.
+priv fn kv_vector_width(f: FullSpec) -> u64 {
+    if f.dim%128 == 0 && f.index.dim%4 == 0 { 4 } else { 1 }
+}
+
 priv fn cache_base(mut s: Spirv, hidden: u64, f: FullSpec, slot: u32) -> u32 {
     s.index(s.times(slot, s.param(0)), cache_width(f), s.u(kv_offset(hidden, f)))
 }
@@ -51,6 +59,10 @@ priv fn normalize_rotate(mut s: Spirv, f: FullSpec, hidden: u64, eps: f32, pos: 
 // Q and K use their own RMSNorm. The key pass also appends the unmodified
 // values. Text has one position for all rotary axes.
 priv fn rotary_shader(hidden: u64, f: FullSpec, eps: f32, key: bool) -> Vec<u32> {
+    rotary_kernel(hidden, f, eps, key, false)
+}
+
+priv fn rotary_kernel(hidden: u64, f: FullSpec, eps: f32, key: bool, tiled: bool) -> Vec<u32> {
     let s = compute_shader()
     let stride = s.param(1)
     let seq = s.sequence(s.quot(s.y, stride))
@@ -61,9 +73,11 @@ priv fn rotary_shader(hidden: u64, f: FullSpec, eps: f32, key: bool) -> Vec<u32>
     let row = s.index(s.y, full_rows(f), s.lane)
     let at = if key { s.offset(s.index(s.x, d, row), f.heads*full_stride(f)) }
         else { s.index(s.x, full_stride(f), row) }
+    let components = kv_vector_width(f)
     let dest = if key {
         let base = cache_base(mut s, hidden, f, seq.slot)
-        s.index(pos, 2*full_kv(f), s.plus(base, s.index(s.x, 2*d, s.lane)))
+        let col = s.index(s.x, 2*d, s.times(s.lane, s.u(components)))
+        s.index(pos, 2*full_kv(f), s.plus(base, col))
     } else { at }
     let weight = if key { hidden + d } else { hidden }
     let values: Vec<u32> = []
@@ -79,10 +93,21 @@ priv fn rotary_shader(hidden: u64, f: FullSpec, eps: f32, key: bool) -> Vec<u32>
         }
         s.join(first)
     }
+    if tiled {
+        let block = s.index(s.quot(s.y, s.u(16)), 8*full_width(f), s.times(s.x, s.u(8*d)))
+        let col = flash_column(mut s)
+        let base = s.plus(block, s.index(s.rem(s.y, s.u(16)), 8, col))
+        for j in 0..d/64 {
+            s.write(INPUT, s.offset(base, j/2*1024+j%2), pack_bf16(mut s, values[j*2], values[j*2+1]))
+        }
+        s.join(active)
+        return finish_shader(mut s)
+    }
     for j in 0..d/32 {
         if key {
-            s.write(STATE, s.offset(dest, j*32), values[j])
-            s.write(STATE, s.offset(dest, d + j*32), s.read(OUTPUT, s.offset(at, full_kv(f) + j*32)))
+            let col = j/components*32*components + j%components
+            s.write(STATE, s.offset(dest, col), values[j])
+            s.write(STATE, s.offset(dest, d + col), s.read(OUTPUT, s.offset(at, full_kv(f) + j*32)))
         } else { s.write(OUTPUT, s.offset(dest, j*32), values[j]) }
     }
     s.join(active)
@@ -90,13 +115,14 @@ priv fn rotary_shader(hidden: u64, f: FullSpec, eps: f32, key: bool) -> Vec<u32>
 }
 
 priv fn attention_shader(hidden: u64, f: FullSpec) -> Vec<u32> {
-    attention_kernel(hidden, f, PARTS, 1)
+    attention_kernel(hidden, f, PARTS, 1, false)
 }
 
 // Query heads in the same group share a key and value. On long prompts
 // compute multiple online softmaxes for each load of the KV cache.
-priv fn attention_kernel(hidden: u64, f: FullSpec, parts: u64, heads: u64) -> Vec<u32> {
-    let s = compute_shader()
+priv fn attention_kernel(hidden: u64, f: FullSpec, parts: u64, heads: u64, shuffle: bool) -> Vec<u32> {
+    let components = kv_vector_width(f)
+    let s = storage_shader(ShaderOptions { shuffle, vector_buffer: if components == 4 { STATE } else { 0 } })
     let d = f.dim
     let row = if heads == 1 { s.y } else { s.x }
     let job = if heads == 1 { s.x } else { s.y }
@@ -109,7 +135,7 @@ priv fn attention_kernel(hidden: u64, f: FullSpec, parts: u64, heads: u64) -> Ve
     let length = s.pick(s.lt(row_in_seq, seq.count), s.offset(s.plus(seq.pos, row_in_seq), 1), s.u(0))
     let query = s.index(row, full_rows(f), s.index(head, full_stride(f), s.lane))
     let base = cache_base(mut s, hidden, f, seq.slot)
-    let key = s.plus(base, s.index(group, 2*d, s.lane))
+    let key = s.plus(base, s.index(group, 2*d, s.times(s.lane, s.u(components))))
     let zero = s.f(0.0)
     let peak: Vec<u32> = []
     let mass: Vec<u32> = []
@@ -133,9 +159,21 @@ priv fn attention_kernel(hidden: u64, f: FullSpec, parts: u64, heads: u64) -> Ve
     let kv = s.index(token, 2*full_kv(f), key)
     let k: Vec<u32> = []
     let v: Vec<u32> = []
-    for j in 0..span {
-        k.push(s.read(STATE, s.offset(kv, j*32)))
-        v.push(s.read(STATE, s.offset(kv, d+j*32)))
+    if components == 4 {
+        let start = s.quot(kv, s.u(4))
+        for j in 0..span/4 {
+            let ks = s.read4(STATE, s.offset(start, j*32))
+            let vs = s.read4(STATE, s.offset(start, j*32+d/4))
+            for i in 0..4 {
+                k.push(s.value(81, 4, [ks, i.to_u32()]))
+                v.push(s.value(81, 4, [vs, i.to_u32()]))
+            }
+        }
+    } else {
+        for j in 0..span {
+            k.push(s.read(STATE, s.offset(kv, j*32)))
+            v.push(s.read(STATE, s.offset(kv, d+j*32)))
+        }
     }
     for i in 0..heads {
         let dot = zero
@@ -143,8 +181,11 @@ priv fn attention_kernel(hidden: u64, f: FullSpec, parts: u64, heads: u64) -> Ve
         let score = s.mul(s.sum(dot), s.f(1.0 / d.to_f32().sqrt()))
         let old = s.getf(peak[i])
         let next = s.maxf(old, score)
-        let rescale = s.exp(s.sub(old, next))
-        let prob = s.exp(s.sub(score, next))
+        // The larger of the old peak and this score always has weight 1.
+        let decay = s.exp(s.sub(zero, s.math(4, s.sub(score, old))))
+        let higher = s.value(186, 2, [score, old])
+        let rescale = s.pickf(higher, decay, s.f(1.0))
+        let prob = s.pickf(higher, s.f(1.0), decay)
         s.put(peak[i], next)
         s.put(mass[i], s.add(s.mul(s.getf(mass[i]), rescale), prob))
         for j in 0..span {

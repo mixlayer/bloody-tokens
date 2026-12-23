@@ -1,0 +1,65 @@
+namespace bloody_tokens
+
+// The mapping from coordinates to a lane's cooperative matrix components
+// is implementation-defined. Before indexing fragments, test A, B^T and
+// the accumulator against a tile numbered 0..255 on the selected device.
+priv fn fragment_probe_shader() -> Vec<u32> {
+    let s = shader_base(true)
+    let valid = s.eq(s.value(4460, 3, [31]), s.u(8))
+    for kind in [32u32, 33] {
+        let count = s.value(4460, 3, [kind])
+        valid = s.value(167, 2, [valid, s.eq(count, s.u(8))])
+    }
+    let match_all = s.local(3, s.u(0))
+    let eight = s.when(valid)
+    let ptr = s.value(65, 8, [INPUT, 23, 23])
+    let a = s.value(4457, 31, [ptr, 23, s.u(8)])
+    let b = s.value(4457, 32, [ptr, 24, s.u(8)])
+    let c = s.value(4457, 33, [s.value(65, 8, [INPUT, 23, s.u(128)]), 23, s.u(16)])
+    let row = s.quot(s.lane, s.u(4))
+    let col = s.times(s.rem(s.lane, s.u(4)), s.u(2))
+    let first = s.index(row, 16, col)
+    for i in 0..8 {
+        let pos = s.offset(first, i/4*128 + i%4/2*8 + i%2)
+        let expect = s.value(112, 4, [pos])
+        let x = s.value(115, 4, [s.value(81, 28, [a, i.to_u32()])])
+        let y = s.value(115, 4, [s.value(81, 28, [b, i.to_u32()])])
+        for v in [x, y, s.value(81, 4, [c, i.to_u32()])] {
+            valid = s.value(167, 2, [valid, s.value(180, 2, [v, expect])])
+        }
+    }
+    s.put(match_all, s.pick(valid, s.u(1), s.u(0)))
+    s.join(eight)
+    s.write(OUTPUT, s.lane, s.value(124, 4, [s.getu(match_all)]))
+    finish_shader(mut s)
+}
+
+// The four lanes of a row each own two pairs of columns, eight
+// columns apart. The second row in the fragment is eight rows below.
+priv fn fragment_scale(mut s: Spirv, a: u32, b: u32) -> u32 {
+    let m: u32 = 36
+    for i in 0..8 { m = s.value(82, 33, [if i < 4 { a } else { b }, m, i.to_u32()]) }
+    m
+}
+
+priv fn accumulator_to_a(mut s: Spirv, c: u32) -> u32 {
+    let a: u32 = 59
+    for j in 0..8 {
+        let i = j.to_u32()
+        let v = s.value(81, 4, [c, i])
+        a = s.value(82, 31, [s.value(115, 28, [v]), a, i])
+    }
+    a
+}
+
+// Return the second BF16 term of an FP32 accumulator split into hi + lo.
+priv fn fragment_remainder(mut s: Spirv, value: u32, rounded: u32) -> u32 {
+    let lo: u32 = 59
+    for j in 0..8 {
+        let i = j.to_u32()
+        let x = s.value(81, 4, [value, i])
+        let hi = s.value(115, 4, [s.value(81, 28, [rounded, i])])
+        lo = s.value(82, 31, [s.value(115, 28, [s.sub(x, hi)]), lo, i])
+    }
+    lo
+}

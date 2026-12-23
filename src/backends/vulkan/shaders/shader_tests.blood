@@ -21,27 +21,54 @@ test "Vulkan shader generation" {
         verify_shader("matvec", matvec_shader(9216, 32))?
         verify_shader("reorder", tile_weights_shader())?
         verify_shader("tiled", build_matvec(2560, 8, true))?
-        verify_shader("gemm", gemm_shader(2560, 32, 64))?
+        verify_shader("gemm", gemm_shader(2560, gemm_tile(18432, 32)))?
+        verify_shader("gemm_square", gemm_shader(9216, gemm_tile(2560, 256)))?
+        verify_shader("gemm_tall", gemm_shader(2560, gemm_tile(12352, 1024)))?
+        verify_shader("gemm_wide", gemm_shader(2560, gemm_tile(18432, 576)))?
+        verify_shader("fused_swiglu", swiglu_gemm_shader(2560, 9216))?
         verify_shader("compact", compact_shader(2560, 248320))?
         verify_shader("proposal", proposal_shader(2560, 248320, 4))?
-        verify_shader("pack", pack_shader(false))?
-        verify_shader("split", pack_shader(true))?
+        verify_shader("pack", pack_shader(.Plain))?
+        verify_shader("split", pack_shader(.Split))?
+        verify_shader("pack_swiglu", pack_shader(.SwiGLU))?
         verify_shader("fold", fold_shader())?
+        verify_shader("predictor_embed", predictor_norm_shader(2560, 1.0e-6, true))?
+        verify_shader("predictor_hidden", predictor_norm_shader(2560, 1.0e-6, false))?
         verify_shader("norm", norm_shader(2560, 1.0e-6, true))?
         verify_shader("swiglu", swiglu_shader(3584))?
         verify_shader("residual", residual_shader())?
         let d = DeltaSpec { keys: 16, values: 32, key_dim: 128, value_dim: 128, taps: 4 }
-        verify_shader("conv", conv_shader(2560, d, GPU_BATCH))?
-        verify_shader("recurrence", recurrence_shader(2560, d, GPU_BATCH))?
-        verify_shader("conv_verify", conv_shader(2560, d, 4))?
-        verify_shader("recurrence_verify", recurrence_shader(2560, d, 4))?
+        verify_shader("conv", conv_shader(2560, d, GPU_BATCH, false))?
+        verify_shader("conv_history", conv_history_shader(2560, d))?
+        verify_shader("conv_tiled", conv_shader(2560, d, 8, true))?
+        verify_shader("recurrence", recurrence_shader(2560, d, GPU_BATCH, true))?
+        verify_shader("recurrence_fallback", recurrence_shader(2560, d, 8, false))?
+        verify_shader("conv_verify", conv_shader(2560, d, 4, false))?
+        verify_shader("recurrence_verify", recurrence_shader(2560, d, 4, false))?
+        verify_shader("coeff", delta_coeff_shader(2560, d))?
+        verify_shader("inverse", delta_inverse_shader(d))?
+        verify_shader("block", delta_block_shader(2560, d))?
         verify_shader("gate", delta_gate_shader(2560, d, 1.0e-6))?
         let f = FullSpec { heads: 16, kv_heads: 4, dim: 256, rotary: 64, theta: 1.0e7, gated: true }
+        verify_shader("fragments", fragment_probe_shader())?
+        verify_shader("flash_q", rotary_kernel(2560, f, 1.0e-6, false, true))?
+        verify_shader("flash_kv", flash_kv_shader(2560, f, 8192))?
+        verify_shader("flash", flash_shader(f, 8192))?
+        verify_shader("flash_out", flash_out_shader(f))?
+        let plain = FullSpec { heads: 16, kv_heads: 8, dim: 128, rotary: 128, theta: 1.0e6, gated: false }
+        verify_shader("flash_q_plain", rotary_kernel(1024, plain, 1.0e-6, false, true))?
+        verify_shader("flash_kv_plain", flash_kv_shader(1024, plain, 1025))?
+        verify_shader("flash_plain", flash_shader(plain, 1025))?
+        verify_shader("flash_out_plain", flash_out_shader(plain))?
         verify_shader("key", rotary_shader(2560, f, 1.0e-6, true))?
         verify_shader("query", rotary_shader(2560, f, 1.0e-6, false))?
         verify_shader("attention", attention_shader(2560, f))?
         verify_shader("merge", merge_shader(f, PARTS))?
-        verify_shader("grouped_attention", attention_kernel(2560, f, PREFILL_PARTS, 4))?
+        verify_shader("grouped_attention", attention_kernel(2560, f, PREFILL_PARTS, 4, true))?
+        verify_shader("grouped_fallback", attention_kernel(2560, f, PREFILL_PARTS, 2, false))?
+        let narrow = FullSpec { heads: 8, kv_heads: 2, dim: 64, rotary: 64, theta: 1.0e6, gated: false }
+        verify_shader("scalar_key", rotary_shader(512, narrow, 1.0e-6, true))?
+        verify_shader("scalar_attention", attention_shader(512, narrow))?
         verify_shader("grouped_merge", merge_shader(f, PREFILL_PARTS))?
         verify_shader("argmax", candidates_shader(248320, 1, 0, 0, true))?
         verify_shader("topk", candidates_shader(248320, TOP_K, 0, 0, true))?

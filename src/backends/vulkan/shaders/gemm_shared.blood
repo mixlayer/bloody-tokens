@@ -1,0 +1,122 @@
+namespace bloody_tokens
+
+// Two subgroups share a 32-column strip of both BF16 operands. Each
+// 16x16 tile takes 32 vec4s, so each lane copies one vector per tile.
+// A panel holds the A tiles followed by B for each of the two K steps.
+priv fn load_panel(mut s: Spirv, tile: GemmTile, width: u64, a: u32, b: u32, offset: u32, feed: u64) -> Vec<u32> {
+    let values: Vec<u32> = []
+    for step in 0..2 {
+        for pair in 0..(tile.tokens+tile.outputs)/32 {
+            let row = pair*32
+            let input = row < tile.tokens
+            let base = if input { a } else { b }
+            // For SwiGLU each warp needs 32 gate rows followed by the
+            // corresponding 32 up rows, a full intermediate width away.
+            let j = if input { row } else { row-tile.tokens }
+            let first = if input || feed == 0 { j } else { j/64*32 + j%64/32*feed }
+            let at = s.offset(s.plus(base, offset), first*width/8 + step*32)
+            let buf = if input { INPUT } else { STATE }
+            values.push(s.value(61, 48, [s.value(65, 52, [buf, 23, at])]))
+        }
+    }
+    values
+}
+
+priv fn publish_panel(mut s: Spirv, lane: u32, values: [u32]) {
+    for i in 0..values.len() {
+        let dst = s.value(65, PANEL_PTR, [PANEL, s.offset(lane, i*64)])
+        s.put(dst, values[i])
+    }
+    s.emit(224, [30, 30, s.u(0x108)]) // Workgroup acquire/release
+}
+
+priv fn multiply_panel(mut s: Spirv, accum: [u32], tile: GemmTile, m: u64, n: u64, a0: u32, b0: u32) {
+    let stride = s.u(2) // 16 BF16 elements per row in units of vec4
+    for step in 0..2 {
+        let offset = step*(tile.tokens+tile.outputs)*2
+        let a: Vec<u32> = []
+        let b: Vec<u32> = []
+        for i in 0..m/16 {
+            let ptr = s.value(65, PANEL_PTR, [PANEL, s.offset(a0, offset+i*32)])
+            a.push(s.value(4457, 31, [ptr, 23, stride]))
+        }
+        for j in 0..n/16 {
+            let ptr = s.value(65, PANEL_PTR, [PANEL, s.offset(b0, offset+j*32)])
+            b.push(s.value(4457, 32, [ptr, 24, stride]))
+        }
+        multiply_tiles(mut s, accum, a, b)
+    }
+}
+
+priv fn shared_gemm_shader(width: u64, tile: GemmTile, feed: u64) -> Vec<u32> {
+    let height = tile.tokens
+    let cols = tile.outputs
+    let s = storage_shader(ShaderOptions { tiles: true, warps: 2, panel_vectors: (height+cols)*4 })
+    let warp = s.value(61, 3, [42])
+    let groups = s.value(61, 5, [18])
+    let rows = s.times(s.value(81, 3, [groups, 1]), s.u(cols))
+    let input = s.times(s.value(81, 3, [groups, 0]), s.u(height*width/4))
+    let a = s.index(s.x, height*width/8, input)
+    let b = s.times(s.y, s.u(if feed == 0 { cols*width/8 } else { cols*width/16 }))
+    let lane = s.index(warp, 32, s.lane)
+    let src = s.index(warp, 2*width, s.lane)
+
+    // Split the output rectangle along one axis. Both subgroups consume
+    // the other operand in full, without a second storage-buffer read.
+    let split_cols = cols == 128
+    let m = if split_cols { height } else { height/2 }
+    let n = if split_cols { cols/2 } else { cols }
+    let x = if split_cols { s.u(0) } else { s.times(warp, s.u(m)) }
+    let y = if split_cols { s.times(warp, s.u(n)) } else { s.u(0) }
+    let a0 = s.times(x, s.u(2))
+    let b0 = s.index(y, 2, s.u(height*2))
+    let accum = tile_accumulators(mut s, m, n)
+    let first = load_panel(mut s, tile, width, a, b, src, feed)
+    publish_panel(mut s, lane, first)
+    // Issue the next loads before the current multiply. Both subgroups
+    // must finish reading the old panel before either can replace it.
+    let lp = s.begin_loop(s.u(64), s.u(width*2))
+    let next = load_panel(mut s, tile, width, a, b, s.plus(lp.index, src), feed)
+    multiply_panel(mut s, accum, tile, m, n, a0, b0)
+    s.emit(224, [30, 30, s.u(0x108)])
+    publish_panel(mut s, lane, next)
+    s.end_loop(lp, 64)
+    multiply_panel(mut s, accum, tile, m, n, a0, b0)
+    let row = s.index(s.x, height, x)
+    if feed == 0 {
+        store_tiles(mut s, accum, m, n, row, s.index(s.y, cols, y), rows)
+    } else {
+        let count = s.times(s.value(81, 3, [groups, 0]), s.u(height*feed))
+        store_swiglu(mut s, accum, row, warp, feed, count)
+    }
+    finish_shader(mut s)
+}
+
+// A 64x128 projection produces 64x64 activations. Instead of writing
+// both FP32 halves to global memory, finish SwiGLU in registers and
+// store only the BF16 tiles consumed by the down projection.
+priv fn swiglu_gemm_shader(width: u64, feed: u64) -> Vec<u32> {
+    shared_gemm_shader(width, GemmTile { tokens: 64, outputs: 128 }, feed)
+}
+
+priv fn store_swiglu(mut s: Spirv, accum: [u32], row: u32, warp: u32, feed: u64, count: u32) {
+    let chunk = s.index(s.y, 4, s.times(warp, s.u(2)))
+    let cell = s.index(s.quot(s.lane, s.u(4)), 8, s.rem(s.lane, s.u(4)))
+    let base = s.plus(count, s.index(row, feed/2, s.index(chunk, 128, cell)))
+    for i in 0..4 {
+        for j in 0..2 {
+            let gate = s.value(61, 33, [accum[4*i+j]])
+            let up = s.value(61, 33, [accum[4*i+j+2]])
+            for pair in 0..4 {
+                let v: Vec<u32> = []
+                for l in 0..2 {
+                    let ix = (pair*2+l).to_u32()
+                    v.push(s.mul(s.silu(s.value(81, 4, [gate, ix])), s.value(81, 4, [up, ix])))
+                }
+                let dest = s.offset(base, i*8*feed+j*128+pair/2*64+pair%2*4)
+                let ptr = s.value(65, 8, [INPUT, 23, s.quot(dest, s.u(4)), s.rem(dest, s.u(4))])
+                s.put(ptr, pack_bf16(mut s, v[0], v[1]))
+            }
+        }
+    }
+}

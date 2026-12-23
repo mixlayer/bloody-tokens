@@ -1,7 +1,19 @@
 namespace bloody_tokens
 
 priv const GPU_BATCH: u64 = 1024
-priv const GPU_BATCHES: [u64; 11] = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, GPU_BATCH]
+
+// Large batches are multiples of 64. The projection planner can pair
+// adjacent tiles without adding any more padding to a prompt.
+priv const GPU_BATCHES: [u64; 22] = [
+    1, 2, 4, 8, 16, 32, 64, 128, 192, 256, 320, 384, 448, 512,
+    576, 640, 704, 768, 832, 896, 960, GPU_BATCH,
+]
+
+priv fn batch_index(tokens: u64) -> u64 {
+    let i: u64 = 0
+    while i < GPU_BATCHES.len() && GPU_BATCHES[i] < tokens { i += 1 }
+    i
+}
 
 priv fn prefill_limit(g: Device) -> u64 { if g.tiles { GPU_BATCH } else { 32 } }
 
@@ -21,8 +33,16 @@ priv fn validate_gpu(c: Decoder) fails { ModelError } {
 priv fn configure_kernels(mut g: Device, c: Decoder) needs { Vk, std.Unsafe } fails { ModelError } {
     let h = c.hidden
     if g.tiles {
-        install(mut g, "pack", pack_shader(false))?
-        install(mut g, "split", pack_shader(true))?
+        if c.predictor && c.tied {
+            install(mut g, "predictor_embed", predictor_norm_shader(h, c.epsilon, true))?
+            install(mut g, "predictor_hidden", predictor_norm_shader(h, c.epsilon, false))?
+        }
+        if g.fused_swiglu {
+            install(mut g, "fused_swiglu", swiglu_gemm_shader(h, c.intermediate))?
+        }
+        install(mut g, "pack", pack_shader(.Plain))?
+        install(mut g, "split", pack_shader(.Split))?
+        install(mut g, "pack_swiglu", pack_shader(.SwiGLU))?
         install(mut g, "fold", fold_shader())?
         install(mut g, "reorder", tile_weights_shader())?
     }
@@ -39,30 +59,81 @@ priv fn configure_kernels(mut g: Device, c: Decoder) needs { Vk, std.Unsafe } fa
         }
         install(mut g, "query", rotary_shader(h, c.full, c.epsilon, false))?
         install(mut g, "key", rotary_shader(h, c.full, c.epsilon, true))?
+        if g.flash {
+            install(mut g, "flash_q", rotary_kernel(h, c.full, c.epsilon, false, true))?
+            install(mut g, "flash_kv", flash_kv_shader(h, c.full, g.context))?
+            install(mut g, "flash", flash_shader(c.full, g.context))?
+            install(mut g, "flash_out", flash_out_shader(c.full))?
+        }
         install(mut g, "attention", attention_shader(h, c.full))?
         install(mut g, "merge", merge_shader(c.full, PARTS))?
         let heads = attention_heads(c.full)
         if heads > 1 {
-            install(mut g, "grouped_attention", attention_kernel(h, c.full, PREFILL_PARTS, heads))?
+            install(mut g, "grouped_attention", attention_kernel(h, c.full, PREFILL_PARTS, heads, g.shuffle))?
             install(mut g, "grouped_merge", merge_shader(c.full, PREFILL_PARTS))?
         }
     }
     if c.layers.contains(.Delta) {
         for batch in [1u64, 2, 4, 8] {
-            install(mut g, "conv/$batch", conv_shader(h, c.delta, batch))?
-            install(mut g, "recurrence/$batch", recurrence_shader(h, c.delta, batch))?
+            install(mut g, "conv/$batch", conv_shader(h, c.delta, batch, false))?
+            install(mut g, "recurrence/$batch", recurrence_shader(h, c.delta, batch, g.shuffle))?
+        }
+        if g.tiles {
+            install(mut g, "conv_history", conv_history_shader(h, c.delta))?
+            install(mut g, "conv_tiled", conv_shader(h, c.delta, 8, true))?
+        }
+        if g.block_delta {
+            install(mut g, "coeff", delta_coeff_shader(h, c.delta))?
+            install(mut g, "inverse", delta_inverse_shader(c.delta))?
+            install(mut g, "block", delta_block_shader(h, c.delta))?
         }
         install(mut g, "gate", delta_gate_shader(h, c.delta, c.epsilon))?
     }
 }
 
+@derive(Copy, Eq)
+priv struct GemmTile { tokens: u64, outputs: u64 }
+
+priv fn GemmTile.key(tile: GemmTile, width: u64) -> str {
+    "gemm/$width/${tile.tokens}/${tile.outputs}"
+}
+
+// Small projections need enough independent workgroups to fill the GPU.
+// For larger ones, pair subgroups along a dimension that divides evenly.
+// The eight-token compensated projection uses both halves of a 16-row tile.
+priv fn gemm_tile(rows: u64, tokens: u64) -> GemmTile {
+    let narrow = rows <= 4096
+    if tokens <= 128 {
+        let height = if narrow && tokens <= 32 { 16 } else { std.num.max(16, std.num.min(tokens, 32)) }
+        let width = if narrow || rows%32 != 0 { 16 }
+            else if rows%64 != 0 || (tokens >= 64 && rows <= 16384) { 32 } else { 64 }
+        return GemmTile { tokens: height, outputs: width }
+    }
+    if rows%64 != 0 { return GemmTile { tokens: 64, outputs: if rows%32 == 0 { 32 } else { 16 } } }
+    // Wider projections reuse the activation strip. Narrower ones have
+    // fewer output groups, so keep them independent and reuse weights.
+    if tokens >= 256 && (!narrow || tokens > 384) {
+        if !narrow && rows%128 == 0 { return GemmTile { tokens: 64, outputs: 128 } }
+        if tokens%128 == 0 { return GemmTile { tokens: 128, outputs: 64 } }
+        if rows%128 == 0 { return GemmTile { tokens: 64, outputs: 128 } }
+    }
+    GemmTile { tokens: 64, outputs: 64 }
+}
+
+priv fn record_gemm(g: Device, cmd: u64, m: Matrix, n: u64, pack: str) needs { Vk } fails { ModelError } {
+    dispatch(g, cmd, pack, m.set, m.cols/PACK_COLS, n)?
+    record_packed_gemm(g, cmd, m, n)?
+}
+
+priv fn record_packed_gemm(g: Device, cmd: u64, m: Matrix, n: u64) needs { Vk } fails { ModelError } {
+    let tile = gemm_tile(m.rows, n)
+    dispatch(g, cmd, tile.key(m.cols), m.set, std.num.max(1, n/tile.tokens), m.rows/tile.outputs)?
+    if n == 8 { dispatch(g, cmd, "fold", m.set, m.rows/4, 1)? }
+}
+
 priv fn record_matrix(g: Device, cmd: u64, m: Matrix, n: u64) needs { Vk } fails { ModelError } {
     if g.tiles && (n >= 16 || split_projection(m, n)) {
-        let height = std.num.max(16, std.num.min(n, 64))
-        let width = tile_width(m.rows, n)
-        dispatch(g, cmd, if n == 8 { "split" } else { "pack" }, m.set, m.cols/64, n)?
-        dispatch(g, cmd, "gemm/${m.cols}/$height/$width", m.set, std.num.max(1, n/height), m.rows/width)?
-        if n == 8 { dispatch(g, cmd, "fold", m.set, m.rows/4, 1)? }
+        record_gemm(g, cmd, m, n, if n == 8 { "split" } else { "pack" })?
     } else if is_tiled(g, m) {
         dispatch(g, cmd, "tiled/${m.cols}/$n", m.set, m.rows/16, 1)?
     } else {
@@ -144,10 +215,9 @@ priv fn prepare_gpu(mut g: Device, mut m: Matrix) needs { Vk, std.Unsafe } fails
         let n = GPU_BATCHES[i]
         if n > prefill_limit(g) || (n > 8 && head) { break }
         if g.tiles && (n >= 16 || split_projection(m, n)) {
-            let height = std.num.max(16, std.num.min(n, 64))
-            let width = tile_width(m.rows, n)
-            let key = "gemm/${m.cols}/$height/$width"
-            if !g.pipelines.contains(key) { install(mut g, key, gemm_shader(m.cols, height, width))? }
+            let tile = gemm_tile(m.rows, n)
+            let key = tile.key(m.cols)
+            if !g.pipelines.contains(key) { install(mut g, key, gemm_shader(m.cols, tile))? }
         } else {
             let kind = if tiled { "tiled" } else { "linear" }
             let key = "$kind/${m.cols}/$n"
@@ -158,11 +228,11 @@ priv fn prepare_gpu(mut g: Device, mut m: Matrix) needs { Vk, std.Unsafe } fails
         if m.role == .Linear || head {
             let cmd = begin_commands(g)?
             record_matrix(g, cmd, m, n)?
-            m.commands.by_batch[i] = end_commands(cmd)?
+            m.commands.by_batch.push(end_commands(cmd)?)
         }
     }
     if head {
-        for i in 0..4 { m.greedy.by_batch[i] = record_head(mut g, m, GPU_BATCHES[i], 1)? }
+        for i in 0..4 { m.greedy.by_batch.push(record_head(mut g, m, GPU_BATCHES[i], 1)?) }
         if compact != 0 {
             for i in 0..3 {
                 let n = GPU_BATCHES[i]
@@ -170,10 +240,10 @@ priv fn prepare_gpu(mut g: Device, mut m: Matrix) needs { Vk, std.Unsafe } fails
                 install(mut g, key, proposal_shader(m.cols, m.rows, n))?
                 let cmd = begin_commands(g)?
                 dispatch(g, cmd, key, compact, m.rows/16, 1)?
-                m.proposals.by_batch[i] = record_selection(mut g, cmd, m, n, 1)?
+                m.proposals.by_batch.push(record_selection(mut g, cmd, m, n, 1)?)
             }
         }
-        for i in 0..3 { m.stochastic.by_batch[i] = record_head(mut g, m, GPU_BATCHES[i], TOP_K)? }
+        for i in 0..3 { m.stochastic.by_batch.push(record_head(mut g, m, GPU_BATCHES[i], TOP_K)?) }
     }
 }
 
@@ -256,12 +326,25 @@ priv fn record_stack(g: Device, c: Decoder, stack: Stack, slot: u64, width: u64,
             pre = "pre"
         }
         let set = b.sets[slot]
+        if g.fused_swiglu && n >= 256 && b.op is .SwiGLU {
+            dispatch(g, cmd, "pack", b.proj.set, c.hidden/PACK_COLS, n)?
+            dispatch(g, cmd, "fused_swiglu", b.proj.set, n/64, c.intermediate/64)?
+            record_packed_gemm(g, cmd, b.out, n)?
+            continue
+        }
         record_matrix(g, cmd, b.proj, n)?
         match b.op {
-            .SwiGLU => dispatch(g, cmd, "swiglu", set, b.out.cols/32, n)?,
+            .SwiGLU => {
+                if g.tiles && n >= 16 {
+                    record_gemm(g, cmd, b.out, n, "pack_swiglu")?
+                    continue
+                }
+                dispatch(g, cmd, "swiglu", set, b.out.cols/32, n)?
+            },
             .Full { .. } => {
                 let f = c.full
-                dispatch(g, cmd, "query", set, f.heads, n)?
+                let flash = g.flash && width >= 128
+                dispatch(g, cmd, if flash { "flash_q" } else { "query" }, set, f.heads, n)?
                 dispatch(g, cmd, "key", set, f.kv_heads, n)?
                 if f.index.budget > 0 && g.context >= f.index.budget+f.index.ratio {
                     dispatch(g, cmd, "index_compress", set, 1, n)?
@@ -269,7 +352,11 @@ priv fn record_stack(g: Device, c: Decoder, stack: Stack, slot: u64, width: u64,
                     dispatch(g, cmd, "index_select", set, 1, n)?
                 }
                 let heads = attention_heads(f)
-                if n >= 128 && heads > 1 {
+                if flash {
+                    dispatch(g, cmd, "flash_kv", set, GPU_BATCH, sequences*f.kv_heads)?
+                    dispatch(g, cmd, "flash", set, f.heads, n/16)?
+                    dispatch(g, cmd, "flash_out", set, f.heads, n)?
+                } else if n >= 128 && heads > 1 {
                     dispatch(g, cmd, "grouped_attention", set, n, f.heads*PREFILL_PARTS/heads)?
                     dispatch(g, cmd, "grouped_merge", set, f.heads, n)?
                 } else {
@@ -279,8 +366,19 @@ priv fn record_stack(g: Device, c: Decoder, stack: Stack, slot: u64, width: u64,
             },
             .Delta { .. } => {
                 let d = c.delta
-                dispatch(g, cmd, "conv/$step", set, delta_channels(d)/d.key_dim, sequences)?
-                dispatch(g, cmd, "recurrence/$step", set, delta_width(d)/(if step > 4 { 4 } else { 1 }), sequences)?
+                if width >= 2*CONV_ROWS && g.tiles {
+                    dispatch(g, cmd, "conv_history", set, delta_channels(d)/32, n/CONV_ROWS)?
+                    dispatch(g, cmd, "conv_tiled", set, delta_channels(d)/d.key_dim, n/CONV_ROWS)?
+                } else {
+                    dispatch(g, cmd, "conv/$step", set, delta_channels(d)/d.key_dim, sequences)?
+                }
+                if g.block_delta && width >= 128 {
+                    dispatch(g, cmd, "coeff", set, d.values, n/16)?
+                    dispatch(g, cmd, "inverse", set, d.values/2, n/16)?
+                    dispatch(g, cmd, "block", set, delta_width(d)/16, sequences)?
+                } else {
+                    dispatch(g, cmd, "recurrence/$step", set, delta_width(d)/recurrence_channels(step, g.shuffle), sequences)?
+                }
                 dispatch(g, cmd, "gate", set, d.values, n)?
             },
         }
@@ -305,7 +403,7 @@ priv fn compile_gpu(g: Device, c: Decoder, mut stack: Stack) needs { Vk } fails 
         for j in 0..GPU_BATCHES.len() {
             let width = GPU_BATCHES[j]
             if width*sequences > prefill_limit(g) { break }
-            program.by_batch[j] = record_stack(g, c, stack, slot, width, sequences, false)?
+            program.by_batch.push(record_stack(g, c, stack, slot, width, sequences, false)?)
             if width == 4 && sequences == 1 && c.predictor {
                 program.verify = record_stack(g, c, stack, slot, width, sequences, true)?
             }

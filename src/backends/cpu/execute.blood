@@ -2,6 +2,7 @@ namespace bloody_tokens
 
 priv layer Cpu(threads: u64): Backend needs { std.tasks.Tasks } {
     fn group_size() -> u64 { 1 }
+    fn group_width(tokens: u64) -> u64 { tokens }
     fn prefill_size() -> u64 { 4 }
     fn failed() -> bool { false }
     fn close() {}
@@ -9,6 +10,7 @@ priv layer Cpu(threads: u64): Backend needs { std.tasks.Tasks } {
     fn prepare_experts(mut _m: Matrix, _data: [u8]) fails { ModelError } {}
     fn bind_block(_cfg: Decoder, mut _block: Block) fails { ModelError } {}
     fn compile(_cfg: Decoder, mut _stack: Stack) fails { ModelError } {}
+    fn prime_predictor(_cfg: Decoder, _embed: Matrix, _p: Predictor, _slot: u64, _pos: u64, _hidden: [f32], _next: [u64]) -> bool { false }
     fn mul(m: Matrix, x: [f32]) -> Vec<f32> { cpu_project(threads, m, x) }
 
     fn run_stack(cfg: Decoder, stack: Stack, files: [std.ReadMap], features: [f32], mut state: Cursor, pos: u64, mut x: [f32], verify: bool) {

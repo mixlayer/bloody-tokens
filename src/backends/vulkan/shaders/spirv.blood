@@ -6,6 +6,7 @@ pub struct Spirv {
     globals: Vec<u32> = [],
     locals: Vec<u32> = [],
     body: u64 = 0,
+    shuffle: bool = false,
     x: u32 = 0, y: u32 = 0, lane: u32 = 0,
 }
 
@@ -32,6 +33,8 @@ priv const INPUT: u32 = 14
 priv const OUTPUT: u32 = 15
 priv const PARAM: u32 = 16
 priv const SCOPE_SUBGROUP: u32 = 25
+priv const PANEL_PTR: u32 = 56
+priv const PANEL: u32 = 57
 priv const RESIDUAL: u64 = 32
 
 priv fn compute_shader() -> Spirv { shader_base(false) }
@@ -41,14 +44,25 @@ priv fn shader_base(tiles: bool) -> Spirv {
 }
 
 priv fn group_shader(tiles: bool, warps: u64) -> Spirv {
-    storage_shader(tiles, warps, false)
+    storage_shader(ShaderOptions { tiles, warps })
 }
 
-priv fn storage_shader(tiles: bool, warps: u64, vector_input: bool) -> Spirv {
-    let s = Spirv {}
+@derive(Copy)
+priv struct ShaderOptions {
+    tiles: bool = false, warps: u64 = 1, vector_buffer: u32 = 0, shuffle: bool = false,
+    panel_vectors: u64 = 0,
+}
+
+priv fn storage_shader(options: ShaderOptions) -> Spirv {
+    let tiles = options.tiles
+    let warps = options.warps
+    let vector = options.vector_buffer
+    let panel = options.panel_vectors > 0
+    let s = Spirv { shuffle: options.shuffle }
     s.emit(17, [1])
     s.emit(17, [61])
     s.emit(17, [63])
+    if s.shuffle { s.emit(17, [65]) } // GroupNonUniformShuffle
     if tiles {
         s.emit(17, [5345]) // VulkanMemoryModel
         s.emit(17, [6022]) // CooperativeMatrixKHR
@@ -67,7 +81,7 @@ priv fn storage_shader(tiles: bool, warps: u64, vector_input: bool) -> Spirv {
     s.emit(71, [17, 11, 26])
     s.emit(71, [18, 11, 24]) // NumWorkgroups
     s.emit(71, [19, 11, 41])
-    if vector_input {
+    if vector != 0 || panel {
         s.emit(71, [49, 6, 16])
         s.emit(71, [50, 2])
         s.emit(72, [50, 0, 35, 0])
@@ -92,13 +106,17 @@ priv fn storage_shader(tiles: bool, warps: u64, vector_input: bool) -> Spirv {
     s.emit(29, [10, 4])
     s.emit(30, [11, 10])
     s.emit(32, [12, 12, 11])
-    if vector_input {
+    if vector != 0 || panel {
         s.emit(29, [49, 48])
         s.emit(30, [50, 49])
         s.emit(32, [51, 12, 50])
         s.emit(32, [52, 12, 48])
     }
-    for i in 0..4 { s.emit(59, [if vector_input && i == 1 { 51 } else { 12 }, STATE+i.to_u32(), 12]) }
+    for i in 0..4 {
+        let buffer = STATE+i.to_u32()
+        let wide = buffer == vector || (panel && (buffer == STATE || buffer == INPUT))
+        s.emit(59, [if wide { 51 } else { 12 }, buffer, 12])
+    }
     s.emit(59, [6, 17, 1])
     s.emit(59, [6, 18, 1])
     s.emit(59, [7, 19, 1])
@@ -110,6 +128,14 @@ priv fn storage_shader(tiles: bool, warps: u64, vector_input: bool) -> Spirv {
     if tiles { matrix_types(mut s) }
     if warps > 1 {
         s.emit(59, [7, 42, 1]) // SubgroupId
+    }
+    if panel {
+        s.emit(43, [3, 53, options.panel_vectors.to_u32()])
+        s.emit(28, [54, 48, 53]) // vec4[panel_vectors]
+        s.emit(32, [55, 4, 54])
+        s.emit(32, [PANEL_PTR, 4, 48])
+        s.emit(59, [55, PANEL, 4]) // Workgroup
+    } else if warps > 1 {
         s.emit(43, [3, 43, warps.to_u32()])
         s.emit(28, [44, 4, 43])
         s.emit(32, [45, 4, 44])
@@ -178,7 +204,24 @@ pub fn Spirv.sigmoid(mut s: Spirv, x: u32) -> u32 {
     s.divide(one, s.add(one, s.exp(s.value(127, 4, [x]))))
 }
 pub fn Spirv.silu(mut s: Spirv, x: u32) -> u32 { s.mul(x, s.sigmoid(x)) }
-pub fn Spirv.sum(mut s: Spirv, x: u32) -> u32 { s.value(350, 4, [SCOPE_SUBGROUP, 0, x]) }
+
+// In hot loops with all 32 lanes active, exchange partial sums directly.
+// Combine neighbors first to keep the NVIDIA subgroup reduction order.
+pub fn Spirv.sum(mut s: Spirv, x: u32) -> u32 {
+    if !s.shuffle { return s.value(350, 4, [SCOPE_SUBGROUP, 0, x]) }
+    s.shuffle_sum(x, 32)
+}
+pub fn Spirv.shuffle_sum(mut s: Spirv, x: u32, lanes: u64) -> u32 {
+    let v = x
+    let mask: u64 = 1
+    while mask < lanes {
+        let other = s.value(346, 4, [SCOPE_SUBGROUP, v, s.u(mask)]) // OpGroupNonUniformShuffleXor
+        v = s.add(v, other)
+        mask *= 2
+    }
+    v
+}
+
 pub fn Spirv.max_group(mut s: Spirv, x: u32) -> u32 { s.value(358, 4, [SCOPE_SUBGROUP, 0, x]) }
 pub fn Spirv.min_group(mut s: Spirv, x: u32) -> u32 { s.value(354, 3, [SCOPE_SUBGROUP, 0, x]) }
 pub fn Spirv.rms(mut s: Spirv, squares: u32, width: u64, eps: f32) -> u32 {
@@ -192,6 +235,9 @@ pub fn Spirv.pickf(mut s: Spirv, cond: u32, a: u32, b: u32) -> u32 { s.value(169
 pub fn Spirv.read(mut s: Spirv, buf: u32, i: u32) -> u32 {
     let ptr = s.value(65, 8, [buf, 23, i])
     s.value(61, 4, [ptr])
+}
+pub fn Spirv.read4(mut s: Spirv, buf: u32, i: u32) -> u32 {
+    s.value(61, 48, [s.value(65, 52, [buf, 23, i])])
 }
 pub fn Spirv.write(mut s: Spirv, buf: u32, i: u32, x: u32) {
     let ptr = s.value(65, 8, [buf, 23, i])

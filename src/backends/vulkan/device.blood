@@ -10,7 +10,13 @@ priv fn vk_ok(result: i32, op: str) fails { ModelError } {
 priv struct Allocation { handle: u64 = 0, memory: u64 = 0, ptr: u64 = 0 }
 
 priv struct Device {
-    tiles: bool = false,
+    // Request optional features before opening. Device discovery clears
+    // unsupported ones before compiling shaders and recording dispatches.
+    tiles: bool = true,
+    shuffle: bool = true,
+    flash: bool = false,
+    block_delta: bool = false,
+    fused_swiglu: bool = false,
     compact: bool = true,
     grouped: bool = false,
     failed: bool = false,
@@ -166,6 +172,7 @@ priv fn open_gpu(mut g: Device, cfg: Decoder, context: u64, slots: u64) needs { 
         if info[6] != 0x10de || info[4] < 0x401000 || info[85].to_u64() < cfg.vocab*cfg.hidden*2 { continue }
         let caps = std.ffi.MutPtr.from_raw<u32>(subgroup)
         if caps.read_at(4) == 32 && (caps.read_at(5) & 32) != 0 && (caps.read_at(6) & 4) != 0 {
+            g.shuffle = g.shuffle && (caps.read_at(6) & 0x10) != 0 // VK_SUBGROUP_FEATURE_SHUFFLE_BIT
             g.max_range = info[85].to_u64()
             physical = devices[i]
             break
@@ -187,7 +194,7 @@ priv fn open_gpu(mut g: Device, cfg: Decoder, context: u64, slots: u64) needs { 
     vk_ok(Vk.layout(d, [32, 0, pack(0,4), bindings], 0, mut g.layout), "CreateDescriptorSetLayout")?
     vk_ok(Vk.pipeline_layout(d, [30, 0, pack(0,1), record(p, [g.layout]), 0, 0], 0, mut g.pipeline_layout), "CreatePipelineLayout")?
     let extra = if cfg.experts.count > 0 { 7*cfg.layers.len()+5 } else { 0 }
-    let capacity = (cfg.layers.len()+1)*(slots+5) + 5 + extra
+    let capacity = (cfg.layers.len()+1)*(slots+5) + 6 + extra
     vk_ok(Vk.descriptors(d, [33, 0, pack(0,capacity), 1, record(p, [pack(7,4*capacity)])], 0, mut g.descriptors), "CreateDescriptorPool")?
     vk_ok(Vk.commands(d, [39, 0, pack(0,family)], 0, mut g.commands), "CreateCommandPool")?
     g.compact = g.compact && cfg.predictor
@@ -203,6 +210,24 @@ priv fn open_gpu(mut g: Device, cfg: Decoder, context: u64, slots: u64) needs { 
     let widest = std.num.max(cfg.intermediate, std.num.max(cfg.hidden*2, std.num.max(full_width(cfg.full), delta_width(cfg.delta))))
     let work = std.num.max(full_scratch(cfg.full), std.num.max(GPU_BATCH*delta_rows(cfg.delta), 2*GPU_BATCH*cfg.intermediate))
     g.input_bytes = 4*std.num.max(GPU_BATCH*widest*3/2, 4*sampling_scratch(cfg.vocab))
+    if g.tiles && cfg.layers.contains(.Delta) {
+        g.input_bytes = std.num.max(g.input_bytes, 4*(GPU_BATCH/CONV_ROWS)*delta_history(cfg.delta))
+    }
+    let f = cfg.full
+    if g.tiles && g.shuffle && cfg.experts.count == 0 {
+        // The down projection reads the packed product at n*intermediate.
+        // It must start past the last input word read by every up tile.
+        g.fused_swiglu = cfg.intermediate >= cfg.hidden*3/2
+        let groups = if g.grouped { 4 } else { 1 }
+        let scratch = 4*(GPU_BATCH*full_width(f)/2 + flash_stride(context, f)*groups)
+        g.flash = f.index.budget == 0 && (f.dim == 128 || f.dim == 256) && scratch <= g.max_range
+        let d = cfg.delta
+        let panels = 4*(GPU_BATCH*delta_width(d) + GPU_BATCH/16*d.values*DELTA_PANEL)
+        g.block_delta = cfg.layers.contains(.Delta) && d.key_dim == 128 && d.value_dim == 128 &&
+            d.values%2 == 0 && panels <= g.max_range
+        if g.flash { g.input_bytes = std.num.max(g.input_bytes, scratch) }
+        if g.block_delta { g.input_bytes = std.num.max(g.input_bytes, panels) }
+    }
     g.output_bytes = 4*std.num.max(std.num.max(GPU_BATCH*cfg.hidden, work), 8*cfg.vocab)
     g.param_bytes = 4*(RESIDUAL + GPU_BATCH*cfg.hidden)
     if cfg.experts.count != 0 {
@@ -226,6 +251,11 @@ priv fn open_gpu(mut g: Device, cfg: Decoder, context: u64, slots: u64) needs { 
     g.buffers.push(g.output)
     g.params = allocate_buffer(g, g.param_bytes, 32, [15, 7, 14, 6])?
     g.buffers.push(g.params)
+    if (g.flash || g.block_delta || g.fused_swiglu) && !supports_fragments(mut g)? {
+        g.fused_swiglu = false
+        g.flash = false
+        g.block_delta = false
+    }
     configure_kernels(mut g, cfg)?
 }
 

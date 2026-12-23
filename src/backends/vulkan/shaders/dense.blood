@@ -18,16 +18,7 @@ priv fn norm_shader(width: u64, eps: f32, residual: bool) -> Vec<u32> {
         sum = s.add(sum, s.mul(v, v))
         values.push(v)
     }
-    let partial = s.sum(sum)
-    let leader = s.leader()
-    s.emit(62, [s.value(65, 46, [47, warp]), partial])
-    s.join(leader)
-    let scope = s.u(2)
-    s.emit(224, [scope, scope, s.u(0x108)])
-    let lane = s.rem(s.lane, s.u(warps))
-    let value = s.value(61, 4, [s.value(65, 46, [47, lane])])
-    let squares = s.pickf(s.lt(s.lane, s.u(warps)), value, s.f(0.0))
-    let scale = s.rms(squares, width, eps)
+    let scale = batch_rms(mut s, sum, warp, warps, width, eps)
     for j in 0..width/(warps*32) {
         let w = s.read(STATE, s.offset(channel, j*warps*32))
         s.write(INPUT, s.offset(base, j*warps*32), s.mul(s.mul(values[j], scale), w))
@@ -53,4 +44,17 @@ priv fn residual_shader() -> Vec<u32> {
     let residual = s.read(PARAM, s.offset(at, RESIDUAL))
     s.write(OUTPUT, at, s.add(s.read(OUTPUT, at), residual))
     finish_shader(mut s)
+}
+
+priv fn batch_rms(mut s: Spirv, sum: u32, warp: u32, warps: u64, width: u64, eps: f32) -> u32 {
+    let partial = s.sum(sum)
+    let leader = s.leader()
+    s.emit(62, [s.value(65, 46, [47, warp]), partial])
+    s.join(leader)
+    let scope = s.u(2)
+    s.emit(224, [scope, scope, s.u(0x108)])
+    let lane = s.rem(s.lane, s.u(warps))
+    let value = s.value(61, 4, [s.value(65, 46, [47, lane])])
+    let squares = s.pickf(s.lt(s.lane, s.u(warps)), value, s.f(0.0))
+    s.rms(squares, width, eps)
 }

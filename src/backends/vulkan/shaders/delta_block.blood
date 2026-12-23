@@ -1,0 +1,214 @@
+namespace bloody_tokens
+
+// One panel per 16-token chunk and value head. The first three
+// matrices have 16 rows and 128 columns. All offsets count 32-bit words.
+// Q and K include decay from the incoming state. The last K includes
+// decay from each update to the end of the chunk.
+priv const DELTA_K: u64 = 1024
+priv const DELTA_TAIL: u64 = 2048
+priv const DELTA_SYSTEM: u64 = 3072 // FP32, beta on the diagonal
+priv const DELTA_ATTN: u64 = 3328
+priv const DELTA_SOLVE: u64 = 3456
+priv const DELTA_FADE: u64 = 3584
+priv const DELTA_PANEL: u64 = 3600
+
+priv fn block_base(mut s: Spirv, d: DeltaSpec, tile: u32, head: u32) -> u32 {
+    s.index(s.index(tile, d.values, head), DELTA_PANEL, s.u(GPU_BATCH*delta_width(d)))
+}
+
+priv fn read_lane(mut s: Spirv, x: u32, lane: u32) -> u32 {
+    s.value(345, 4, [SCOPE_SUBGROUP, x, lane])
+}
+
+// Compute causal QK and KK tiles and the three operands for the
+// recurrent pass. For log decay G[i], the multiplier from j to i is
+// exp(G[i]-G[j]). Padded steps have zero beta and unit decay.
+priv fn delta_coeff_shader(hidden: u64, d: DeltaSpec) -> Vec<u32> {
+    let s = storage_shader(ShaderOptions { tiles: true, shuffle: true })
+    let layout = delta_layout(hidden, d)
+    let base = block_base(mut s, d, s.y, s.x)
+    let tile = s.times(s.y, s.u(16))
+    let stride = s.param(1)
+    let seq = s.sequence(s.quot(tile, stride))
+    let start = s.rem(tile, stride)
+    let active = s.when(s.lt(start, seq.count))
+    let t = s.rem(s.lane, s.u(16))
+    let live = s.lt(s.plus(start, t), seq.count)
+    let z = s.f(0.0)
+    let at = s.offset(s.index(s.plus(tile, t), delta_rows(d), s.x), delta_channels(d)+delta_width(d))
+    let g = s.add(s.read(OUTPUT, at), s.read(STATE, s.offset(s.x, layout.bias)))
+    let softplus = s.pickf(s.value(186, 2, [g, s.f(20.0)]), g, s.math(28, s.add(s.f(1.0), s.exp(g))))
+    let fade = s.pickf(live, s.mul(s.read(STATE, s.offset(s.x, layout.decay)), softplus), z)
+    let beta = s.pickf(live, s.sigmoid(s.read(OUTPUT, s.offset(at, d.values))), z)
+    let prefix = fade
+    for n in [1u64, 2, 4, 8] {
+        let above = read_lane(mut s, prefix, s.rem(s.offset(t, 16-n), s.u(16)))
+        prefix = s.add(prefix, s.pickf(s.lt(t, s.u(n)), z, above))
+    }
+    let total = read_lane(mut s, prefix, s.u(15))
+    let first = s.leader()
+    s.write(INPUT, s.offset(base, DELTA_FADE), s.exp(total))
+    s.join(first)
+    let rid = s.quot(s.lane, s.u(4))
+    let cid = s.times(s.rem(s.lane, s.u(4)), s.u(2))
+    let khead = s.quot(s.x, s.u(d.values/d.keys))
+    let qbase = s.index(s.plus(tile, rid), delta_rows(d), s.index(khead, d.key_dim, cid))
+    let dest = s.plus(base, s.index(rid, 8, s.quot(cid, s.u(2))))
+    let gs = [read_lane(mut s, prefix, rid), read_lane(mut s, prefix, s.offset(rid, 8))]
+    let di = [s.exp(gs[0]), s.exp(gs[1])]
+    let last = [s.exp(s.sub(total, gs[0])), s.exp(s.sub(total, gs[1]))]
+    let inside = [s.lt(s.plus(start, rid), seq.count), s.lt(s.offset(s.plus(start, rid), 8), seq.count)]
+    let kk: u32 = 36
+    let qk: u32 = 36
+    for j in 0..d.key_dim/16 {
+        let qfrag: u32 = 59
+        let kfrag: u32 = 59
+        let kt: u32 = 60
+        for pair in 0..4 {
+            let r = pair/2
+            let src = s.offset(qbase, j*16+r*8*delta_rows(d)+pair%2*8)
+            let ptr = s.offset(dest, 128*j+r*64+pair%2*4)
+            let qs: Vec<u32> = []
+            let ks: Vec<u32> = []
+            for n in 0..2 {
+                let q = s.pickf(inside[r], s.read(OUTPUT, s.offset(src, n)), z)
+                let k = s.pickf(inside[r], s.read(OUTPUT, s.offset(src, n+delta_key(d))), z)
+                let idx = (pair*2+n).to_u32()
+                qfrag = s.value(82, 31, [s.value(115, 28, [q]), qfrag, idx])
+                let val = s.value(115, 28, [k])
+                kfrag = s.value(82, 31, [val, kfrag, idx])
+                kt = s.value(82, 32, [val, kt, idx])
+                qs.push(q)
+                ks.push(k)
+            }
+            s.write(INPUT, ptr, pack_bf16(mut s, s.mul(qs[0], di[r]), s.mul(qs[1], di[r])))
+            let neg = s.value(127, 4, [di[r]])
+            s.write(INPUT, s.offset(ptr, DELTA_K), pack_bf16(mut s, s.mul(ks[0], neg), s.mul(ks[1], neg)))
+            s.write(INPUT, s.offset(ptr, DELTA_TAIL), pack_bf16(mut s, s.mul(ks[0], last[r]), s.mul(ks[1], last[r])))
+        }
+        kk = s.value(4459, 33, [kfrag, kt, kk])
+        qk = s.value(4459, 33, [qfrag, kt, qk])
+    }
+    for pair in 0..4 {
+        let r = pair/2
+        let row = s.offset(rid, r*8)
+        let b = read_lane(mut s, beta, row)
+        let values: Vec<u32> = []
+        for j in 0..2 {
+            let col = s.offset(cid, pair%2*8+j)
+            let idx = (pair*2+j).to_u32()
+            let dec = s.exp(s.sub(gs[r], read_lane(mut s, prefix, col)))
+            let h = s.pickf(s.lt(col, row), s.mul(s.value(81, 4, [kk, idx]), dec), z)
+            let a = s.pickf(s.lt(row, col), z, s.mul(s.value(81, 4, [qk, idx]), dec))
+            s.write(INPUT, s.offset(s.plus(base, s.index(row, 16, col)), DELTA_SYSTEM), s.pickf(s.eq(col, row), b, h))
+            values.push(a)
+        }
+        s.write(INPUT, s.offset(dest, DELTA_ATTN+r*64+pair%2*4), pack_bf16(mut s, values[0], values[1]))
+    }
+    s.join(active)
+    finish_shader(mut s)
+}
+
+// Solve W = beta * (I - H W) by forward substitution, where H is
+// the strictly lower triangle of decayed KK. Each half-warp solves
+// one head and each lane owns a column. Store W transposed for the MMA.
+priv fn delta_inverse_shader(d: DeltaSpec) -> Vec<u32> {
+    let s = storage_shader(ShaderOptions { shuffle: true })
+    let stride = s.param(1)
+    let tile = s.times(s.y, s.u(16))
+    let seq = s.sequence(s.quot(tile, stride))
+    let active = s.when(s.lt(s.rem(tile, stride), seq.count))
+    let lane = s.rem(s.lane, s.u(16))
+    let head = s.index(s.x, 2, s.quot(s.lane, s.u(16)))
+    let base = block_base(mut s, d, s.y, head)
+    let row = s.offset(s.plus(base, lane), DELTA_SYSTEM)
+    let z = s.f(0.0)
+    let one = s.f(1.0)
+    let w: Vec<u32> = []
+    let group = s.minus(s.lane, lane)
+    for i in 0..16 {
+        let a = s.read(INPUT, s.offset(row, i*16))
+        let v = s.pickf(s.eq(lane, s.u(i)), one, z)
+        for k in 0..i { v = s.sub(v, s.mul(read_lane(mut s, a, s.offset(group, k)), w[k])) }
+        w.push(s.mul(v, read_lane(mut s, a, s.offset(group, i))))
+    }
+    let out = s.index(lane, 8, s.offset(base, DELTA_SOLVE))
+    for i in 0..8 { s.write(INPUT, s.offset(out, i), pack_bf16(mut s, w[2*i], w[2*i+1])) }
+    s.join(active)
+    finish_shader(mut s)
+}
+
+priv fn block_b(mut s: Spirv, base: u32, at: u64, col: bool) -> u32 {
+    let p = s.value(65, 8, [INPUT, 23, s.offset(base, at)])
+    s.value(4457, 32, [p, if col { 24 } else { 23 }, s.u(8)])
+}
+
+// A subgroup owns 16 value channels across all 128 keys. Update the
+// FP32 state S once per chunk. The matrices below are transposed so
+// the state and residuals can stay in registers as left operands.
+//   E = W (V - K S),  O = Q S + A E,  S' = fade S + K_tail^T E
+priv fn delta_block_shader(hidden: u64, d: DeltaSpec) -> Vec<u32> {
+    let s = storage_shader(ShaderOptions { tiles: true })
+    let layout = delta_layout(hidden, d)
+    let seq = s.sequence(s.y)
+    let active = s.when(s.lt(s.u(0), seq.count))
+    let row = s.times(s.y, s.param(1))
+    let channel = s.times(s.x, s.u(16))
+    let h = s.quot(channel, s.u(d.value_dim))
+    let mem = s.index(seq.slot, layout.size-layout.history, s.u(layout.memory))
+    let cache = s.index(seq.bank, delta_memory(d), s.index(channel, d.key_dim, mem))
+    let state = tile_accumulators(mut s, 16, d.key_dim)
+    let resume = s.when(s.lt(s.u(0), seq.pos))
+    for j in 0..d.key_dim/16 {
+        let ptr = s.value(65, 8, [STATE, 23, s.offset(cache, 16*j)])
+        s.put(state[j], s.value(4457, 33, [ptr, 23, s.u(d.key_dim)]))
+    }
+    s.join(resume)
+    let lp = s.begin_loop(s.u(0), seq.count)
+    let start = s.plus(row, lp.index)
+    let base = block_base(mut s, d, s.quot(start, s.u(16)), h)
+    let src = s.offset(s.index(start, delta_rows(d), channel), 2*delta_key(d))
+    let diff = s.value(4457, 33, [s.value(65, 8, [OUTPUT, 23, src]), 24, s.u(delta_rows(d))])
+    let out: u32 = 36
+    for j in 0..d.key_dim/16 {
+        let current = s.value(61, 33, [state[j]])
+        let a = accumulator_to_a(mut s, current)
+        let q = block_b(mut s, base, 128*j, true)
+        let k = block_b(mut s, base, DELTA_K+128*j, true)
+        out = s.value(4459, 33, [a, q, out])
+        diff = s.value(4459, 33, [a, k, diff])
+        // A rounding error in the prediction feeds back into every
+        // later chunk. Include the low bits in both state products.
+        let lo = fragment_remainder(mut s, current, a)
+        out = s.value(4459, 33, [lo, q, out])
+        diff = s.value(4459, 33, [lo, k, diff])
+    }
+    // Mask the uninitialized projection rows before multiplying by W.
+    let col = s.plus(lp.index, s.times(s.rem(s.lane, s.u(4)), s.u(2)))
+    let masked: u32 = 36
+    for j in 0..8 {
+        let live = s.lt(s.offset(col, j%4/2*8+j%2), seq.count)
+        let v = s.pickf(live, s.value(81, 4, [diff, j.to_u32()]), s.f(0.0))
+        masked = s.value(82, 33, [v, masked, j.to_u32()])
+    }
+    let w = block_b(mut s, base, DELTA_SOLVE, false)
+    let a = block_b(mut s, base, DELTA_ATTN, true)
+    let e = accumulator_to_a(mut s, s.value(4459, 33, [accumulator_to_a(mut s, masked), w, 36]))
+    out = s.value(4459, 33, [e, a, out])
+    let dest = s.index(start, delta_width(d), channel)
+    s.emit(4458, [s.value(65, 8, [INPUT, 23, dest]), out, 24, s.u(delta_width(d))])
+    let alpha = s.read(INPUT, s.offset(base, DELTA_FADE))
+    let scale = fragment_scale(mut s, alpha, alpha)
+    for j in 0..d.key_dim/16 {
+        let k = block_b(mut s, base, DELTA_TAIL+128*j, false)
+        let prev = s.value(133, 33, [s.value(61, 33, [state[j]]), scale])
+        s.put(state[j], s.value(4459, 33, [e, k, prev]))
+    }
+    s.end_loop(lp, 16)
+    for j in 0..d.key_dim/16 {
+        let ptr = s.value(65, 8, [STATE, 23, s.offset(cache, 16*j)])
+        s.emit(4458, [ptr, s.value(61, 33, [state[j]]), 23, s.u(d.key_dim)])
+    }
+    s.join(active)
+    finish_shader(mut s)
+}

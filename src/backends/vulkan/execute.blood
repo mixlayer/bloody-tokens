@@ -1,9 +1,8 @@
 namespace bloody_tokens
 
 priv fn command_for(commands: Commands, n: u64) -> u64 {
-    let i: u64 = 0
-    while (1u64 << i) < n { i += 1 }
-    commands.by_batch[i]
+    let i = batch_index(n)
+    if i < commands.by_batch.len() { commands.by_batch[i] } else { 0 }
 }
 
 priv layer Nvidia(move gpu: Device): Backend needs { Vk, std.Unsafe } {
@@ -42,6 +41,14 @@ priv layer Nvidia(move gpu: Device): Backend needs { Vk, std.Unsafe } {
         if err is .Some(e) { fail e }
     }
 
+    fn prime_predictor(cfg: Decoder, embed: Matrix, p: Predictor, slot: u64, pos: u64, hidden: [f32], next: [u64]) -> bool {
+        std.sync.Mutex.with<Device, bool>(lock) { mut g =>
+            try { cache_predictor(g, cfg, embed, p, slot, pos, hidden, next)? } catch {
+                ModelError { .. } => { g.failed = true; true },
+            }
+        }
+    }
+
     fn mul(m: Matrix, x: [f32]) -> Vec<f32> {
         std.sync.Mutex.with<Device, Vec<f32>>(lock) { mut g =>
             let n = x.len()/m.cols
@@ -73,8 +80,7 @@ priv layer Nvidia(move gpu: Device): Backend needs { Vk, std.Unsafe } {
             params.write_at(0, g.context.to_u32())
             // Stride over the dispatched rows, including padding. Otherwise
             // extra rows in a solo prompt could select stale batch metadata.
-            let stride: u64 = 1
-            while stride < width { stride *= 2 }
+            let stride = GPU_BATCHES[batch_index(width)]
             params.write_at(1, stride.to_u32())
             if cfg.experts.count > 0 {
                 params.write_at(2, (stride*size).to_u32())
@@ -117,7 +123,7 @@ priv layer Nvidia(move gpu: Device): Backend needs { Vk, std.Unsafe } {
             }
             upload_vector(g.input, x)
             let cmd = command_for(head.greedy, n)
-            if sampling[0].proposal && head.proposals.by_batch[0] != 0 { cmd = command_for(head.proposals, n) }
+            if sampling[0].proposal && !head.proposals.by_batch.is_empty() { cmd = command_for(head.proposals, n) }
             let params = std.ffi.MutPtr.from_raw<u32>(g.params.ptr)
             if sampling[0].temperature > 0.0 {
                 for i in 0..n {
@@ -135,6 +141,8 @@ priv layer Nvidia(move gpu: Device): Backend needs { Vk, std.Unsafe } {
             ids
         }
     }
+
+    fn group_width(tokens: u64) -> u64 { GPU_BATCHES[batch_index(tokens)] }
 
     fn group_size() -> u64 {
         std.sync.Mutex.with<Device, u64>(lock) { mut g => if g.grouped { 4 } else { 1 } }

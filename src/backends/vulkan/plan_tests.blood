@@ -1,0 +1,39 @@
+namespace bloody_tokens
+
+test "Vulkan prompt widths cover every tile and preserve grouped strides" {
+    assert GPU_BATCHES[batch_index(3)] == 4
+    assert GPU_BATCHES[batch_index(129)] == 192
+    assert GPU_BATCHES[batch_index(513)] == 576
+    assert batch_index(GPU_BATCH+1) == GPU_BATCHES.len()
+    for slots in [1u64, 2, 4] {
+        for n in 1..(GPU_BATCH/slots+1) {
+            let width = GPU_BATCHES[batch_index(n)]
+            assert width >= n && width < n+64
+            assert width*slots <= GPU_BATCH
+            assert GPU_BATCHES[batch_index(width*slots)] == width*slots
+            if width >= 64 { assert width%64 == 0 && width%CONV_ROWS == 0 }
+        }
+    }
+}
+
+test "GEMM tiles exactly cover the packed prompt and projection" {
+    // Include outputs divisible by only 16, 32 or 64, and both wide and
+    // narrow projections. Padding is the responsibility of the batch plan.
+    for rows in [16u64, 96, 2560, 4096, 10240, 12352, 18432] {
+        for n in GPU_BATCHES {
+            if n < 8 { continue }
+            let tile = gemm_tile(rows, n)
+            assert std.num.max(16u64, n)%tile.tokens == 0 && rows%tile.outputs == 0
+            assert tile.tokens%16 == 0 && tile.outputs%16 == 0
+            if tile.tokens >= 64 && tile.outputs >= 64 {
+                assert tile.tokens%64 == 0 && tile.outputs%64 == 0
+                assert tile.tokens + tile.outputs <= 192
+            }
+        }
+    }
+    assert gemm_tile(2560, 8) == GemmTile { tokens: 16, outputs: 16 }
+    assert gemm_tile(2560, 64) == GemmTile { tokens: 32, outputs: 16 }
+    assert gemm_tile(2560, 256) == GemmTile { tokens: 64, outputs: 64 }
+    assert gemm_tile(12352, 1024) == GemmTile { tokens: 128, outputs: 64 }
+    assert gemm_tile(18432, 576) == GemmTile { tokens: 64, outputs: 128 }
+}

@@ -12,6 +12,9 @@ priv fn matrix_types(mut s: Spirv) {
     s.emit(32, [34, 7, 33])
     s.emit(43, [4, 35, 0])
     s.emit(44, [33, 36, 35])
+    s.emit(43, [28, 58, 0])
+    s.emit(44, [31, 59, 58])
+    s.emit(44, [32, 60, 58])
 }
 
 // Round to nearest, ties to even. The packed activation follows the
@@ -23,18 +26,37 @@ priv fn round_bf16(mut s: Spirv, x: u32) -> u32 {
     s.plus(bits, s.offset(odd, 32767))
 }
 
-priv fn pack_shader(split: bool) -> Vec<u32> {
-    let s = compute_shader()
+@derive(Copy, Eq)
+priv enum PackMode { Plain, Split, SwiGLU }
+
+// One workgroup covers a 256-column strip. The feed-forward down
+// projection consumes packed SiLU(gate)*up directly from the two halves
+// of the preceding projection, with just the usual BF16 rounding.
+priv const PACK_COLS: u64 = 256
+
+priv fn pack_shader(mode: PackMode) -> Vec<u32> {
+    let split = mode == .Split
+    let s = group_shader(false, PACK_COLS/64)
     let groups = s.value(61, 5, [18])
-    let width = s.times(s.value(81, 3, [groups, 0]), s.u(32))
+    let width = s.times(s.value(81, 3, [groups, 0]), s.u(PACK_COLS/2))
     let elements = s.times(width, s.value(81, 3, [groups, 1]))
-    let col = s.index(s.x, 32, s.lane)
-    let src = s.times(s.plus(s.times(s.y, width), col), s.u(2))
+    let col = s.index(s.x, PACK_COLS/2, s.index(s.value(61, 3, [42]), 32, s.lane))
     let block_row = s.times(s.quot(s.y, s.u(16)), s.times(width, s.u(16)))
     let tile = s.index(s.quot(col, s.u(8)), 128, block_row)
     let dest = s.plus(tile, s.index(s.rem(s.y, s.u(16)), 8, s.rem(col, s.u(8))))
-    let x = s.read(INPUT, src)
-    let y = s.read(INPUT, s.offset(src, 1))
+    let row = s.times(s.y, width)
+    let src = s.times(s.plus(row, col), s.u(2))
+    let x: u32 = 0
+    let y: u32 = 0
+    if mode == .SwiGLU {
+        let gate = s.plus(src, s.times(row, s.u(2)))
+        let up = s.plus(gate, s.times(width, s.u(2)))
+        x = s.mul(s.silu(s.read(OUTPUT, gate)), s.read(OUTPUT, up))
+        y = s.mul(s.silu(s.read(OUTPUT, s.offset(gate, 1))), s.read(OUTPUT, s.offset(up, 1)))
+    } else {
+        x = s.read(INPUT, src)
+        y = s.read(INPUT, s.offset(src, 1))
+    }
     let a = round_bf16(mut s, x)
     let b = round_bf16(mut s, y)
     let at = s.plus(dest, s.times(elements, s.u(if split { 4 } else { 2 })))
@@ -57,6 +79,10 @@ priv fn packed_pair(mut s: Spirv, a: u32, b: u32) -> u32 {
     s.value(124, 4, [s.value(197, 3, [lo, hi])])
 }
 
+priv fn pack_bf16(mut s: Spirv, x: u32, y: u32) -> u32 {
+    packed_pair(mut s, round_bf16(mut s, x), round_bf16(mut s, y))
+}
+
 priv fn fold_shader() -> Vec<u32> {
     let s = compute_shader()
     let groups = s.value(81, 3, [s.value(61, 5, [18]), 0])
@@ -64,11 +90,6 @@ priv fn fold_shader() -> Vec<u32> {
     let residual = s.index(groups, 32, index)
     s.write(OUTPUT, index, s.add(s.read(OUTPUT, index), s.read(OUTPUT, residual)))
     finish_shader(mut s)
-}
-
-priv fn tile_width(rows: u64, n: u64) -> u64 {
-    if n <= 32 && rows <= 4096 { 16 }
-    else if rows%64 == 0 { 64 } else if rows%32 == 0 { 32 } else { 16 }
 }
 
 // The down projection has a long reduction and relatively few output
@@ -80,7 +101,10 @@ priv fn split_projection(m: Matrix, n: u64) -> bool {
 // X[M,K] times W[N,K] transposed. Each contiguous 16x16 BF16 tile
 // occupies 128 storage words. Neighboring workgroups vary the token
 // dimension first, reusing the same cache lines of W across the prompt.
-priv fn gemm_shader(width: u64, m: u64, n: u64) -> Vec<u32> {
+priv fn gemm_shader(width: u64, tile: GemmTile) -> Vec<u32> {
+    let m = tile.tokens
+    let n = tile.outputs
+    if m >= 64 && n >= 64 { return shared_gemm_shader(width, tile, 0) }
     let s = shader_base(true)
     let groups = s.value(61, 5, [18])
     let rows = s.times(s.value(81, 3, [groups, 1]), s.u(n))
@@ -88,17 +112,21 @@ priv fn gemm_shader(width: u64, m: u64, n: u64) -> Vec<u32> {
     let a0 = s.index(s.x, m*width/2, input)
     let b0 = s.times(s.y, s.u(n*width/2))
     let accum = matrix_tiles(mut s, width, m, n, a0, b0, false)
+    let row = s.times(s.x, s.u(m))
     let col = s.times(s.y, s.u(n))
+    store_tiles(mut s, accum, m, n, row, col, rows)
+    finish_shader(mut s)
+}
+
+priv fn store_tiles(mut s: Spirv, accum: [u32], m: u64, n: u64, row: u32, col: u32, rows: u32) {
     for i in 0..m/16 {
-        let row = s.index(s.x, m, s.u(i*16))
-        let start = s.plus(s.times(row, rows), col)
+        let start = s.plus(s.times(s.offset(row, i*16), rows), col)
         for j in 0..n/16 {
             let dst = s.value(65, 8, [OUTPUT, 23, s.offset(start, j*16)])
             let value = s.value(61, 33, [accum[i*(n/16)+j]])
             s.emit(4458, [dst, value, 23, rows])
         }
     }
-    finish_shader(mut s)
 }
 
 // Load-time reorder only. Copy the raw BF16 pairs without conversions.
@@ -116,16 +144,28 @@ priv fn tile_weights_shader() -> Vec<u32> {
     finish_shader(mut s)
 }
 
+priv fn tile_accumulators(mut s: Spirv, m: u64, n: u64) -> Vec<u32> {
+    let accum: Vec<u32> = []
+    for _ in 0..m*n/256 { accum.push(s.local(33, 36)) }
+    accum
+}
+
+priv fn multiply_tiles(mut s: Spirv, accum: [u32], a: [u32], b: [u32]) {
+    for i in 0..a.len() {
+        for j in 0..b.len() {
+            let dst = accum[i*b.len()+j]
+            let sum = s.value(61, 33, [dst])
+            s.put(dst, s.value(4459, 33, [a[i], b[j], sum]))
+        }
+    }
+}
 
 // Expert banks stay row-major to avoid a second full checkpoint copy.
 // Their 16x16 B tiles have the original leading dimension.
 priv fn matrix_tiles(mut s: Spirv, width: u64, m: u64, n: u64, a0: u32, b0: u32, raw: bool) -> Vec<u32> {
     let stride = s.u(8)
     let leading = if raw { s.u(width/2) } else { stride }
-    let accum: Vec<u32> = []
-    for _ in 0..m*n/256 {
-        accum.push(s.local(33, 36))
-    }
+    let accum = tile_accumulators(mut s, m, n)
     let lp = s.begin_loop(s.u(0), s.u(width*8))
     let a: Vec<u32> = []
     let b: Vec<u32> = []
@@ -138,13 +178,7 @@ priv fn matrix_tiles(mut s: Spirv, width: u64, m: u64, n: u64, a0: u32, b0: u32,
         let at = s.offset(s.plus(b0, k), j*8*width)
         b.push(s.value(4457, 32, [s.value(65, 8, [STATE, 23, at]), 24, leading]))
     }
-    for i in 0..a.len() {
-        for j in 0..b.len() {
-            let dst = accum[i*b.len()+j]
-            let sum = s.value(61, 33, [dst])
-            s.put(dst, s.value(4459, 33, [a[i], b[j], sum]))
-        }
-    }
+    multiply_tiles(mut s, accum, a, b)
     s.end_loop(lp, 128)
     accum
 }

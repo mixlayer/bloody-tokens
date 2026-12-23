@@ -109,9 +109,18 @@ Images, audio, tools, structured output, reasoning mode, background requests and
 - `--full-draft-head` uses the original BF16 vocabulary projection for proposals. By default the tiled GPU path also builds a shared INT8 copy of that projection at startup with one scale per 128 weights. It saves bandwidth on draft tokens and takes about 625 MiB for 4B. The main decoder always scores the full vocabulary with the original BF16 weights. `--no-mtp` skips both the predictor and the extra copy.
 - `--serve PORT` starts the loopback HTTP server. Use `--serve 0` to choose an available port. The older `--port PORT` spelling is an alias.
 
-Blood generates SPIR-V at startup. No external kernel collection is needed. Vulkan executes the projections, residuals, block normalization, SwiGLU, rotary embeddings, causal grouped-query attention, DeltaNet convolution and recurrence. GPU sampling performs greedy selection or top-20 reduction, temperature scaling, nucleus truncation and the random draw. Only the selected token IDs cross back from the sampler. The CPU handles HTTP, tokenization, embedding lookup, normalization at the vocabulary and predictor boundaries, and speculative scheduling.
+Blood generates SPIR-V at startup. No external kernel collection is needed. Vulkan executes the projections, residuals, block normalization, SwiGLU, rotary embeddings, causal grouped-query attention, DeltaNet convolution and recurrence. GPU sampling performs greedy selection or top-20 reduction, temperature scaling, nucleus truncation and the random draw. Only the selected token IDs cross back from the sampler. The CPU handles HTTP, tokenization, main model embedding lookup, normalization before the vocabulary projection and speculative scheduling.
 
-On devices supporting 16×16×16 BF16 cooperative matrices with FP32 accumulation, Blood reorders the weights once and processes up to 1,024 prompt tokens per pass. Other supported NVIDIA devices use the subgroup kernels with up to 32 tokens. CPU prompt batches contain up to four tokens. BF16 rounding and the order of floating-point reductions can change close token decisions between backends or batch sizes.
+On devices supporting 16×16×16 BF16 cooperative matrices with FP32 accumulation, Blood reorders the weights once and processes up to 1,024 prompt tokens per pass. Above 64 tokens, each sequence rounds up to the next 64-row tile. A 513-token prompt uses 576 rows. Only real tokens advance the cache. Other supported NVIDIA devices use the subgroup kernels with up to 32 tokens. CPU prompt batches contain up to four tokens. BF16 rounding and the order of floating-point reductions can change close token decisions between backends or batch sizes.
+
+The [projection planner](src/backends/vulkan/plan.blood) chooses matrix tiles from the prompt batch and output dimensions. Short prompts use small tiles so more workgroups can run at once. For larger projections, [two subgroups share a 32-column strip](src/backends/vulkan/shaders/gemm_shared.blood) of the activations and weights. They start loading the next strip while multiplying the current one. The kernel uses up to 12 KiB of workgroup memory and the same BF16 weights as decoding.
+
+For dense models, Blood [checks the GPU’s matrix layout](src/backends/vulkan/shaders/fragments.blood) at startup before using kernels that access individual tile elements. The planner selects kernels automatically based on head dimensions, subgroup support and available storage buffer range.
+
+- At a padded width of 128 rows per sequence, [tiled attention](src/backends/vulkan/shaders/flash.blood) starts processing 16 queries and 16 keys at a time. It uses temporary BF16 tiles, an online FP32 softmax and FP32 accumulators. The persistent key/value cache stays FP32.
+- At the same width, [DeltaNet](src/backends/vulkan/shaders/delta_block.blood) solves the dependencies within each 16-token block, then updates the FP32 recurrent state once per block. Two BF16 terms retain more of the state’s precision in the matrix products.
+- With at least 256 padded rows across a batch, the [fused gate and up projection](src/backends/vulkan/shaders/gemm_shared.blood) applies SwiGLU in registers and writes packed BF16 tiles directly for the down projection.
+- When a single request uses Qwen’s tied-embedding predictor, [full 1,024-token chunks before the last chunk](src/backends/vulkan/predictor.blood) only need to populate its key/value cache. The GPU gathers and normalizes the predictor inputs and skips the attention result and feed-forward layer. The final chunk runs the full predictor when a draft is needed.
 
 With multiple slots, the GPU scheduler allows up to 2 ms for simultaneous requests to arrive. It batches up to four compatible requests, keeps their caches and sampling parameters separate, and skips clients waiting for a socket write. Greedy and sampled requests form separate groups. If a combined cache exceeds the device storage buffer range, the scheduler interleaves individual requests.
 
@@ -146,14 +155,57 @@ VK_DRIVER_FILES=/usr/share/vulkan/icd.d/nvidia_icd.json ./bloody-tokens --device
 
 ## Measured on an NVIDIA GB10
 
-Both engines loaded the same official Qwen3.5-4B BF16 checkpoint with an 8,192-token context, four request slots and greedy decoding. The comparison uses a warm Blood release build with `--serve 8080 --device gpu --parallel 4` and earlier SGLang 1.0.1+g9aa213f253d3 measurements on the same machine. Both allow three draft steps on a single request. Blood uses one step for batched requests. The previous Blood release used one step throughout.
+### Time to first text
 
-| Workload | Previous Blood | Blood | SGLang |
+These measurements use the official Qwen3.5-4B BF16 checkpoint, an 8,192-token context and a single streaming client over loopback. Blood ran with `--serve 0 --device gpu --context 8192 --parallel 4 --mtp-steps 3`. Each entry is the median of three warm requests, timed from sending the request to receiving the first nonempty text delta. Each request asked for eight greedy tokens with thinking disabled and no cross-request prefix reuse.
+
+The synthetic prompt starts with `Read these words.`, repeats ` blue` on the second line and ends with `Write a story about puppies.` on the third. The chat template and fixed text take 24 tokens. The code prompts ask the model to explain speculative decoding and include excerpts from this server’s [API source](src/api). Input counts include the chat template.
+
+#### Blood without SGLang loaded
+
+The baseline is the release build immediately before the tiled attention, block DeltaNet, fused SwiGLU and predictor changes. Both builds use the same shared-memory GEMM planner.
+
+| Input tokens | Prompt | Before | Current | Less time waiting |
+| ---: | --- | ---: | ---: | ---: |
+| 256 | Repeated word | 85 ms | 71 ms | 16.6% |
+| 512 | Repeated word | 158 ms | 123 ms | 22.3% |
+| 1,024 | Repeated word | 316 ms | 239 ms | 24.3% |
+| 2,048 | Repeated word | 703 ms | 482 ms | 31.4% |
+| 4,096 | Repeated word | 1,621 ms | 992 ms | 38.8% |
+| 8,128 | Repeated word | 4,038 ms | 2,150 ms | 46.7% |
+| 4,032 | Source code | 1,605 ms | 988 ms | 38.5% |
+| 8,064 | Source code | 4,003 ms | 2,125 ms | 46.9% |
+
+The two builds produced identical eight-token replies on both code prompts and at eight of nine synthetic lengths tested, including 64, 128 and 768 tokens. They chose different story openings at 4,096 tokens. With the same 4,096-token prompt and a 128-token reply, median end-to-end time fell from 5.99 s to 4.74 s. Generated text and draft acceptance can affect this second measurement.
+
+#### Blood and SGLang on the same GPU
+
+This separate run kept both servers resident and sent requests to one at a time, alternating the order. Blood used `/v1/responses`. SGLang 1.0.1+g9aa213f253d3 used `/generate` with the same rendered prompt, BF16, four slots, three NEXTN steps, top-k 1, four draft tokens and the radix cache disabled. The client checked reported token counts and zero SGLang cache hits on each request. GPU clocks differed between the two experiments. Compare engines within this run.
+
+| Input tokens | Prompt | Blood | SGLang |
+| ---: | --- | ---: | ---: |
+| 256 | Repeated word | 62 ms | 98 ms |
+| 512 | Repeated word | 84 ms | 114 ms |
+| 1,024 | Repeated word | 161 ms | 174 ms |
+| 2,048 | Repeated word | 324 ms | 322 ms |
+| 4,096 | Repeated word | 660 ms | 655 ms |
+| 8,128 | Repeated word | 1,487 ms | 1,253 ms |
+| 4,032 | Source code | 697 ms | 634 ms |
+| 8,064 | Source code | 1,490 ms | 1,225 ms |
+
+Blood reached first text sooner through 1,024 tokens. The two engines were within 1% at 2,048 and 4,096 tokens on the repeated word. SGLang led on both code prompts and the longest repeated-word prompt. At GPU utilization above 95%, the median sampled SM clock was about 1.19 GHz in the standalone Blood run and 2.39 GHz during the paired requests. No clocks were locked.
+
+<details>
+<summary>Earlier decode, batching and GEMM measurements</summary>
+
+Both engines loaded the same official Qwen3.5-4B BF16 checkpoint with an 8,192-token context, four request slots and greedy decoding. The comparison uses a warm Blood release build with `--serve 0 --device gpu --parallel 4` and earlier SGLang 1.0.1+g9aa213f253d3 measurements on the same machine. Both allow three draft steps on a single request. Blood uses one step for batched requests. The first column of results is from an earlier Blood release that used one step throughout.
+
+| Workload | Earlier Blood, one draft | Blood | SGLang |
 | --- | ---: | ---: | ---: |
-| Single-stream decode, tokens/s | 38.5 | 51.7 | 43.9 |
-| Four concurrent streams, total tokens/s | 35.4 | 133.4 | 133.5 |
-| First text, 18–25 input tokens | 141 ms | 49 ms | 115 ms |
-| First text, 1,024 input tokens | 2,996 ms | 415 ms | 164 ms |
+| Single-stream decode, tokens/s | 38.5 | 51.8 | 43.9 |
+| Four concurrent streams, total tokens/s | 35.4 | 135.4 | 133.5 |
+| First text, 18–25 input tokens | 141 ms | 48 ms | 115 ms |
+| First text, 1,024 input tokens | 2,996 ms | 316 ms | 164 ms |
 
 The client streamed over loopback using Blood’s Responses endpoint and SGLang’s native generate endpoint with the same rendered prompts. Each engine ran three trials per workload with no cross-request prompt cache. Single-stream decode pools the tokens after the first text delta and divides by their total generation time. The other rows report medians. Four-stream throughput includes prompt processing and runs from the first request until all four finish. It covers four 64-token replies per trial.
 
@@ -161,13 +213,39 @@ Single-stream results varied with draft acceptance. Each prompt requested 128 to
 
 | Prompt | Blood tokens/s |
 | --- | ---: |
-| `Write a story about puppies.` | 40.9 |
-| `Write a python program to generate all permutations. Explain.` | 51.2 |
-| `Count from 1 to 200 separated by commas.` | 71.3 |
+| `Write a story about puppies.` | 41.1 |
+| `Write a python program to generate all permutations. Explain.` | 52.0 |
+| `Count from 1 to 200 separated by commas.` | 69.9 |
 
 The concurrent trials add `Write a story about a trip to the moon.` The long prompt has three lines consisting of `Read these words.`, 1,000 repetitions of ` blue` and the first story prompt. It requests eight output tokens.
 
-For the same single-stream workload, `--mtp-steps 1` reached 43.0 tokens/s and `--no-mtp` reached 26.4 tokens/s. All 24 measured replies matched across the three Blood configurations. Generated text can differ between engines. Longer prompts still take more time to reach the first token in Blood. Earlier CPU measurements with 20 Arm cores ranged from 9.9 to 11.1 tokens/s on the short prompts.
+In earlier runs of the same single-stream workload, `--mtp-steps 1` reached 43.0 tokens/s and `--no-mtp` reached 26.4 tokens/s. All 24 measured replies matched across the three Blood configurations. Generated text can differ between engines. Earlier CPU measurements with 20 Arm cores ranged from 9.9 to 11.1 tokens/s on the short prompts.
+
+### Earlier Vulkan matrix multiplication comparison
+
+The last two builds differ only in matrix multiplication. The earlier baseline predates the prompt batching, attention and DeltaNet changes. Each entry is the median time to first text over three warm requests with the settings above. Repeat ` blue` once per input token beyond the 24 tokens in the rest of the prompt and chat template. Each request asked for eight output tokens. All 45 replies matched byte for byte between the two matrix implementations.
+
+| Input tokens | 68e11ea | Previous GEMM | Shared-memory GEMM | Time saved vs previous GEMM |
+| ---: | ---: | ---: | ---: | ---: |
+| 32 | — | 49 ms | 48 ms | 2.2% |
+| 64 | 69 ms | 67 ms | 53 ms | 20.6% |
+| 128 | — | 78 ms | 64 ms | 17.7% |
+| 192 | — | 90 ms | 74 ms | 17.7% |
+| 256 | 117 ms | 102 ms | 86 ms | 15.2% |
+| 320 | — | 124 ms | 109 ms | 11.9% |
+| 384 | — | 139 ms | 121 ms | 13.5% |
+| 512 | 203 ms | 173 ms | 156 ms | 9.5% |
+| 513 | 328 ms | 188 ms | 174 ms | 7.6% |
+| 768 | 368 ms | 267 ms | 237 ms | 11.3% |
+| 1,024 | 415 ms | 342 ms | 316 ms | 7.6% |
+| 1,536 | 697 ms | 564 ms | 521 ms | 7.7% |
+| 2,048 | 945 ms | 754 ms | 698 ms | 7.3% |
+| 4,096 | 2,328 ms | 1,737 ms | 1,625 ms | 6.4% |
+| 8,128 | 6,317 ms | 4,268 ms | 4,045 ms | 5.2% |
+
+Separate Vulkan timestamp measurements put the total time spent in matrix multiplication at 199.6 ms before and 172.0 ms after the change for 1,024 input tokens. The table includes all prompt processing and the first streamed text delta.
+
+</details>
 
 ## Verification
 
@@ -186,6 +264,8 @@ QWEN_TEST_MODEL=Qwen3.5-4B QWEN_TEST_DEVICE=gpu BLOOD_NO_VERDICT_CACHE=1 \
   blood test --release --timeout 180 --show-output -k 'official checkpoint inference'
 ```
 
-Set `QWEN_TEST_MODEL` to the directory name under `models/` and `QWEN_TEST_DEVICE` to `cpu` or `gpu`. The test compares multilingual token IDs, 26 next-token predictions and the final logit against float32 Transformers, then checks generation, seeded top-p sampling, ties and forced draft rejection. GPU tests also check causal masking across prompt widths, independent sampling, rollback after partial acceptance and slot reuse. Set `QWEN_TEST_FALLBACK=1` to exercise the subgroup path.
+Set `QWEN_TEST_MODEL` to the directory name under `models/` and `QWEN_TEST_DEVICE` to `cpu` or `gpu`. The test compares multilingual token IDs, next-token predictions and the final logit against float32 Transformers, then checks generation, seeded top-p sampling, ties and forced draft rejection. GPU tests also check causal masking across prompt widths, independent sampling, rollback after partial acceptance and slot reuse.
+
+On dense models with tiled prefill, every hidden state in a 513-token prompt and the following decode step must match exactly when split across solo and batched execution. The test also checks cosine similarity above 0.995 for each 64-token section against FP32 attention and sequential recurrence, including the final partial section and the next decode step. Where available, it compares the predictor cache shortcut with a full pass. Run `QWEN_TEST_FALLBACK=1 make smoke` to exercise subgroup kernels without cooperative matrices or shuffles.
 
 The tokenizer uses the checkpoint's vocabulary, merge list, added tokens and non-thinking text template. The Unicode category and NFC tables in [unicode_data.blood](src/tokenizer/unicode_data.blood) are derived from [Unicode 16.0](https://www.unicode.org/Public/16.0.0/ucd/) under the [Unicode license](UNICODE-LICENSE.txt).
